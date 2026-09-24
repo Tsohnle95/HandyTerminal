@@ -37,6 +37,23 @@
 --   while the app is still hidden (invisible), and the visible glide only
 --   ever changes the height.  No diagonal travel, ever.
 --
+-- * GEOMETRY READBACKS ARE UNTRUSTED (learned the hard way): while the app is
+--   hidden, AX frame reads can come back as (0,0,0,0) or as stale values, and
+--   a single bad read used to poison the saved lattice to floor=0 -- after
+--   which every retract became a zero-motion no-op (the window did not
+--   shrink, it just vanished: "it teleports").  Rules, enforced in code:
+--     - never probe while the app is hidden (unhide first, re-hide after);
+--     - a readback below MIN_PLAUSIBLE_H (80px) is INVALID: ignore it, never
+--       let it reach the lattice or the glide endpoints;
+--     - a measured lattice must pass sanity checks (floor 80..400, step
+--       5..45) or it is discarded in favour of the previous known-good one;
+--     - never write a height below the validated floor.
+--
+-- * ONE HOLD = ONE GESTURE: once a scroll has triggered a show/hide, the rest
+--   of that hold (including trackpad momentum, which can keep emitting ticks
+--   for over a second) is swallowed.  Without the latch, a late momentum tick
+--   re-triggers the opposite action and the slide reverses mid-flight.
+--
 -- * The app is only ever hidden when every visible window in it is the
 --   drop's.  If you (or anything else) open another Terminal window, the
 --   module will not sweep or hide it; the drop parks without the app hide.
@@ -172,6 +189,20 @@ local function appWindows()
   return (ok and wins) or {}
 end
 
+-- A geometry readback below this is not physical for a terminal window: while
+-- the app is hidden, AX can report (0,0,0,0) (measured).  Such a read is
+-- INVALID and must never reach the lattice, the glide endpoints or a decision.
+local MIN_PLAUSIBLE_H = 80
+
+-- validated readback: the window's height, or nil when untrustworthy
+local function frameH(w)
+  if not w then return nil end
+  local ok, f = pcall(function() return w:frame() end)
+  if not ok or not f or type(f.h) ~= "number" then return nil end
+  if f.h < MIN_PLAUSIBLE_H then return nil end
+  return f.h
+end
+
 function isOurs(w)
   if not w then return false end
   local a = w:application()
@@ -225,6 +256,17 @@ local function hideAppIfOurs(app, ours)
   return true
 end
 
+local function ensureAppVisible()
+  local app = currentApp()
+  if not app then return false end
+  local okh, hid = pcall(function() return app:isHidden() end)
+  if okh and hid then
+    pcall(function() app:unhide() end)
+    return true -- was hidden; caller may re-hide
+  end
+  return false
+end
+
 -- --------------------------------------------------------------- screen math --
 local function screenFor()
   if M.cfg.screen == "mouse" then
@@ -271,17 +313,32 @@ end
 M.lattice = {}
 do
   local ok, saved = pcall(function() return hs.settings.get(LATTICE_KEY) end)
-  if ok and type(saved) == "table" then M.lattice = saved end
+  if ok and type(saved) == "table" then
+    -- sanity-filter whatever was on disk: a corrupted save (floor=0) must not
+    -- survive a reload
+    for k, v in pairs(saved) do
+      if type(v) == "table" and type(v.floor) == "number" and type(v.step) == "number"
+         and v.floor >= MIN_PLAUSIBLE_H and v.floor <= 400 and v.step >= 5 and v.step <= 45 then
+        M.lattice[k] = v
+      end
+    end
+  end
 end
 
 local function saveLattice()
   pcall(function() hs.settings.set(LATTICE_KEY, M.lattice) end)
 end
 
--- Probe the lattice for `w` on screen `scr`.  Call only while the window is
--- parked/hidden: it writes and reads the frame a few dozen times.
+-- Probe the lattice for `w` on screen `scr`.  ALWAYS with the app visible:
+-- hidden-app geometry reads are unreliable (measured: they return (0,0,0,0)),
+-- and a single bad read used to poison the lattice to floor=0, after which
+-- every retract was a zero-motion no-op ("it teleports").  Probe writes at
+-- or below the floor cause no visible change; a re-probe is rare (first run,
+-- font change, or a failed sanity check) and at most blips one row.
 local function probeLattice(scr, w)
   local key = scr and scr:id() and tostring(scr:id()) or "?"
+  local prev = M.lattice[key]
+  local rehide = ensureAppVisible()
   local full, usable = scr:fullFrame(), scr:frame()
   local x, top, wd = full.x, usable.y, full.w
   local function req(h)
@@ -293,7 +350,7 @@ local function probeLattice(scr, w)
   local step, base
   local last = floor
   for i = 1, 40 do
-    local v = req(floor + i)
+    local v = req(math.floor(floor) + i)
     if v ~= last then
       step = v - last
       base = last
@@ -301,12 +358,21 @@ local function probeLattice(scr, w)
     end
     last = v
   end
-  if not step or step <= 0 then step = 16 end -- not found: safe fallback
-  local L = { floor = floor, step = step, base = base or floor, at = os.time() }
+  local plausible = type(floor) == "number" and floor >= MIN_PLAUSIBLE_H and floor <= 400
+                    and type(step) == "number" and step >= 5 and step <= 45
+  if not plausible then
+    trace("lattice probe implausible (floor=%s step=%s): keeping previous",
+      tostring(floor), tostring(step))
+    if prev and prev.floor then w:setFrame({ x = x, y = top, w = wd, h = prev.floor }, 0) end
+    if rehide then local a = currentApp() if a then pcall(function() a:hide() end) end end
+    return prev
+  end
+  local L = { floor = math.floor(floor), step = step, base = math.floor(base or floor), at = os.time() }
   M.lattice[key] = L
   saveLattice()
-  req(floor)
-  trace("lattice %s: floor=%d step=%d", key, floor, step)
+  req(L.floor)
+  if rehide then local a = currentApp() if a then pcall(function() a:hide() end) end end
+  trace("lattice %s: floor=%d step=%d", key, L.floor, L.step)
   return L
 end
 
@@ -358,12 +424,16 @@ local function watchForNewWindow(tries)
     spawnBefore = nil
     cache = found
     local gm = geom(M.screen or M.screenHint or screenFor())
-    -- Hide the app right away (the window is invisible from here on), then
-    -- give the window its full size so the command starts in a full-height
-    -- grid.  Park to the sliver only after it has settled: spawned one row
-    -- tall, the startup output scrolls away and the reveal shows nothing.
-    hideAppIfOurs(found:application(), found)
+    -- Give the window its full size FIRST, while everything is still in plain
+    -- sight (the command starts in a full-height grid; spawned one row tall,
+    -- its startup output scrolls away and the reveal shows nothing), measure
+    -- the row lattice while the app is still visible (hidden reads lie), and
+    -- only then hide the app -- the window and all of this become invisible
+    -- from here on, and a pull-down during the settle still works.
     found:setFrame({ x = gm.x, y = gm.top, w = gm.w, h = gm.openH }, 0)
+    local scr = M.screen or M.screenHint or screenFor()
+    if not latticeFor(scr) then probeLattice(scr, found) end
+    hideAppIfOurs(found:application(), found)
     trace("drop terminal is up; settling before parking")
     after(2.0, function()
       if M.state == "hidden" then
@@ -371,19 +441,19 @@ local function watchForNewWindow(tries)
       end
     end)
     -- Park only after the command has settled: a TUI cold start takes a few
-    -- seconds and it should finish that at full size, not mid-shrink.  First
-    -- measure the row lattice of this screen (still hidden, invisible).
+    -- seconds and it should finish that at full size, not mid-shrink.  The
+    -- lattice is already measured; park to its floor and re-check the floor
+    -- against a fresh (visible) measurement if it does not land.
     after(6.0, function()
       if M.state ~= "hidden" then return end
-      local scr = M.screen or M.screenHint or screenFor()
       local L = latticeFor(scr)
       if not L then L = probeLattice(scr, found) end
       local floor = (L and L.floor) or gm.collapsedH
       found:setFrame({ x = gm.x, y = gm.top, w = gm.w, h = floor }, 0)
-      local f = found:frame()
-      if f and L and math.abs(f.h - L.floor) > 2 then
+      local f = frameH(found)
+      if f and L and math.abs(f - L.floor) > 2 then
         L = probeLattice(scr, found)      -- font or scale changed: re-measure
-        found:setFrame({ x = gm.x, y = gm.top, w = gm.w, h = L.floor }, 0)
+        if L then found:setFrame({ x = gm.x, y = gm.top, w = gm.w, h = L.floor }, 0) end
       end
       hideAppIfOurs(found:application(), found)
       trace("parked; floor is %dpx", (L and L.floor) or -1)
@@ -517,6 +587,9 @@ end
 M.state = "hidden"          -- hidden | showing | shown | hiding
 M.screen = nil              -- screen the drop lives on (remembered at show time)
 M.prevWindow = nil          -- to restore focus after a retract
+M.openH = nil               -- last known-good open height (hide fallback when
+                            -- a live readback is unavailable)
+M.fired = false             -- one hold = one gesture (set on the first scroll)
 
 function M.show()
   if M.state == "shown" or M.state == "showing" then return end
@@ -533,22 +606,24 @@ function M.show()
   local scr = freshScreen()
   M.screen = scr
   local gm = geom(scr)
+  -- Floor comes from the VALIDATED lattice, never from a readback of the
+  -- hidden window (those can be (0,0,0,0) and once poisoned the whole chain).
+  local L = gm.lat
+  local floorHere = (L and L.floor) or nil
+  if not floorHere then
+    L = probeLattice(scr, w)                 -- visible probe; re-hides itself
+    floorHere = (L and L.floor) or math.max(1, M.cfg.collapsedHeight or 24)
+  end
+  gm.lat, gm.collapsedH = L, floorHere
   -- 1) Park geometry + snap to the target screen in ONE instant write while
   --    the app is hidden: cross-screen moves are never part of the visible
   --    motion (that was the "diagonal slide between monitors").
-  w:setFrame({ x = gm.x, y = gm.top, w = gm.w, h = gm.collapsedH }, 0)
-  local f = w:frame()
-  local floorHere = (f and f.h) or gm.collapsedH
-  -- 2) Make sure the row lattice for this screen is measured (still hidden).
-  local L = gm.lat
-  if not L or math.abs((L.floor or floorHere) - floorHere) > 2 then
-    L = probeLattice(scr, w)
-    floorHere = L.floor
-  end
-  gm.lat, gm.collapsedH = L, floorHere
   w:setFrame({ x = gm.x, y = gm.top, w = gm.w, h = floorHere }, 0)
-  -- 3) Now reveal and glide, height only.
+  -- 2) Reveal, then RE-ASSERT the floor frame while visible: hidden writes
+  --    normally land, but this costs one instant write and rules out any
+  --    stale/quantized geometry being on screen at the start of the glide.
   w:application():unhide()
+  w:setFrame({ x = gm.x, y = gm.top, w = gm.w, h = floorHere }, 0)
   w:raise()
   w:focus()
   local openExact = gm.openH
@@ -559,6 +634,7 @@ function M.show()
   trace("show on %s: %d -> %d", tostring(scr:name()), floorHere, openExact)
   glide(w, gm, floorHere, openExact, M.cfg.slide, function()
     M.state = "shown"
+    M.openH = openExact
     pcall(function() if w:isVisible() then w:focus() end end)
   end, "show")
 end
@@ -574,16 +650,31 @@ function M.hide()
   local gm = geom(scr)
   local L = gm.lat
   if not L then L = probeLattice(scr, w) gm.lat = L end
-  local floor = L.floor
+  local floor = (L and L.floor) or math.max(1, M.cfg.collapsedHeight or 24)
   M.state = "hiding"
-  local hcur = w:frame()
-  local h0 = math.max((hcur and hcur.h) or gm.openH, floor)
+  -- start height: a validated live readback, but NEVER lower than the last
+  -- known-good open height -- a stale-but-plausible readback of the PARKED
+  -- height while the panel was really open made the retract glide 160->160
+  -- (one no-op write) and then vanish: the user-visible "teleport".  Taking
+  -- the max is safe: a wrong-and-larger h0 only writes the larger value on
+  -- the first frame (16ms) before descending smoothly.
+  local hcur = frameH(w)
+  local h0 = math.max(hcur or 0, M.openH or 0, floor)
   trace("hide on %s: %d -> %d", tostring(scr:name()), h0, floor)
   glide(w, gm, h0, floor, M.cfg.slide, function()
     M.state = "hidden"
+    M.openH = nil
     w:setFrame({ x = gm.x, y = gm.top, w = gm.w, h = floor }, 0)
-    -- hide the app on the next tick so the final floor frame composites first
-    after(0.05, function()
+    -- settle, then validate the parked height WHILE still visible (readbacks
+    -- are only trustworthy while the app is up); re-measure if it drifted,
+    -- and only then hide the app
+    after(0.10, function()
+      local f = frameH(w)
+      local L2 = M.lattice[tostring(scr:id())]
+      if f and L2 and math.abs(f - L2.floor) > 3 then
+        L2 = probeLattice(scr, w)
+        if L2 then w:setFrame({ x = gm.x, y = gm.top, w = gm.w, h = L2.floor }, 0) end
+      end
       hideAppIfOurs(w:application(), w)
     end)
     local pw = M.prevWindow
@@ -593,17 +684,6 @@ function M.hide()
         if pw:isVisible() then pw:focus() else pw:application():activate() end
       end)
     end
-    -- sanity: the floor on this screen can change if the font was zoomed;
-    -- re-measure silently while hidden (invisible) when it no longer matches
-    after(0.6, function()
-      if M.state ~= "hidden" then return end
-      local f = w:frame()
-      local L2 = M.lattice[tostring(scr:id())]
-      if f and L2 and math.abs(f.h - L2.floor) > 2 then
-        L2 = probeLattice(scr, w)
-        w:setFrame({ x = gm.x, y = gm.top, w = gm.w, h = L2.floor }, 0)
-      end
-    end)
   end, "hide")
 end
 
@@ -630,10 +710,18 @@ local function watchdog()
   local scr = M.screen or M.screenHint
   local gm = geom(scr)
   local L = gm.lat
-  if not L then L = probeLattice(scr, w) gm.lat = L end
-  local want = { x = gm.x, y = gm.top, w = gm.w, h = L.floor }
+  local floor = (L and L.floor) or nil
+  if not floor then
+    -- no validated lattice for this screen yet: probe while visible (rare)
+    L = probeLattice(scr, w)
+    floor = (L and L.floor) or nil
+  end
+  if not floor then return end
+  local want = { x = gm.x, y = gm.top, w = gm.w, h = floor }
   local f = w:frame()
-  if not f or math.abs(f.y - want.y) > 2 or math.abs(f.h - want.h) > 2 or math.abs(f.x - want.x) > 2 then
+  local h = (f and type(f.h) == "number" and f.h) or nil
+  local bad = (not f) or (not h) or h < MIN_PLAUSIBLE_H
+  if bad or math.abs(f.y - want.y) > 2 or math.abs(h - want.h) > 2 or math.abs(f.x - want.x) > 2 then
     w:setFrame(want, 0)
   end
 end
@@ -671,7 +759,7 @@ local tap = hs.eventtap.new({ D.keyDown, D.keyUp, D.scrollWheel, D.tapDisabledBy
       if e:getProperty(hs.eventtap.event.properties.keyboardEventAutorepeat) == 1 then
         return true -- swallow repeats while held
       end
-      held, used = true, false
+      held, used, M.fired = true, false, false
       heldFlags = { shift = flags.shift or nil }
       -- The user is about to gesture: refresh the target screen now, outside
       -- the tap callback.  Only needed when following the focused window.
@@ -685,6 +773,7 @@ local tap = hs.eventtap.new({ D.keyDown, D.keyUp, D.scrollWheel, D.tapDisabledBy
     else
       if not held then return true end
       held = false
+      M.fired = false
       if not used then postBacktick() end
       return true
     end
@@ -692,6 +781,11 @@ local tap = hs.eventtap.new({ D.keyDown, D.keyUp, D.scrollWheel, D.tapDisabledBy
   if t == D.scrollWheel then
     if not held then return false end
     used = true
+    -- one hold = one gesture: after the first trigger, swallow the rest of
+    -- the hold (trackpad momentum keeps emitting ticks for up to ~2s, and a
+    -- late tick used to re-trigger the OPPOSITE action and reverse the slide
+    -- in mid-air)
+    if M.fired then return true end
     local now = hs.timer.secondsSinceEpoch()
     if now - lastAction < M.cfg.cooldown then return true end
     local idx = hs.eventtap.event.properties
@@ -702,6 +796,7 @@ local tap = hs.eventtap.new({ D.keyDown, D.keyUp, D.scrollWheel, D.tapDisabledBy
     local down = (d < 0)  -- negative = content scrolls down (natural on trackpads)
     if M.cfg.flip then down = not down end
     lastAction = now
+    M.fired = true
     M.lastScroll = { pd = pd, ld = ld, down = down }
     M.gestureAt = now
     -- Run the work outside the tap callback.  The callback must return fast,
@@ -742,18 +837,18 @@ end)
 -- ------------------------------------------------------------------ debug ---
 function M.debug()
   local w = findWindow()
-  local f = w and w:frame() or nil
+  local h = frameH(w)
   local scr = M.screen or M.screenHint
   local L = scr and M.lattice[tostring(scr:id())]
   return string.format(
-    "state=%s visible=%s app=%s screen=%s lattice=%s collapsed=%s frame=%s wpressed=%s used=%s tap=%s",
+    "state=%s visible=%s app=%s screen=%s lattice=%s collapsed=%s h=%s wpressed=%s used=%s tap=%s",
     M.state,
     tostring(w and w:isVisible()),
     M.cfg.app,
     scr and (tostring(scr:id()) .. "/" .. tostring(scr:name())) or "-",
     L and string.format("floor=%d step=%d", L.floor, L.step) or "-",
     tostring(M.collapsedActual),
-    f and string.format("%.0f,%.0f %.0fx%.0f", f.x, f.y, f.w, f.h) or "-",
+    h and string.format("%d", h) or "unreadable",
     tostring(held), tostring(used), tostring(tap:isEnabled()))
 end
 
