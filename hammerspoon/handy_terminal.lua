@@ -6,7 +6,7 @@
 --   tap ` alone           -> types a normal backtick
 --   cmd+alt+`             -> same as the scroll gesture (fallback toggle)
 --
--- It is a plain kitty window running a normal login shell, so you can load
+-- It is a plain kitty window running an interactive shell, so you can load
 -- whatever you like in it (run hermes, vim, htop...).  The session stays alive
 -- while the terminal is parked off-screen.
 --
@@ -19,37 +19,45 @@
 --     usable screen: it snaps the top edge back to the menu bar within ~0.5s of
 --     the window "arriving" somewhere.
 --   * A *partially* off-screen position IS accepted while position writes keep
---     arriving faster than that snap-back check (we write every 8ms).
+--     arriving faster than that snap-back check.  Measured with the 8ms step:
+--     200 ticks in 1.60s, the window reports exactly the y written, 0px deviation.
 --   * Only the AXFrame write path (hs.window:setFrame) is honoured for
 --     off-screen positions; AXPosition (hs.window:setTopLeft) is silently
 --     dropped for them.
 --   So: slide the window with a stream of setFrame() calls at a constant
 --   height.  Constant height also means kitty never has to re-layout or repaint
---   its grid during the slide -> no flicker, no jank.
+--   its grid during the slide (~9% of one core measured) -> no flicker.
 
 local M = {}
 
 -- ------------------------------------------------------------------ config --
 M.cfg = {
-  -- Kitty binary and what to run inside the drop terminal.  This is a shell
-  -- fragment: change it to load whatever you want at startup, e.g.
-  --   command = "hermes"                        -- the agent, ready to chat
-  --   command = "exec /bin/zsh -il"             -- plain blank shell (default)
-  -- The login shell is used so that PATH entries from ~/.zshrc (like the
-  -- hermes CLI) are available.
+  -- Kitty binary and what to run inside the drop terminal.  "" (the default)
+  -- gives a plain interactive shell -- a blank terminal on boot that you load
+  -- anything into.  Set a shell fragment to start something on top of it:
+  --   command = "hermes"      -- the agent, ready to chat
+  -- The fragment runs via /bin/zsh -ic (so your ~/.zshrc PATH applies) and is
+  -- followed by "exec /bin/zsh -i", so the terminal stays alive when it exits.
+  -- NOTE: never wrap this as `zsh -lic 'exec zsh -il'` -- that sources ~/.zshrc
+  -- twice and shows duplicate startup output.
   kitty   = "/Applications/kitty.app/Contents/MacOS/kitty",
-  command = "/bin/zsh -lic 'cd ~; exec /bin/zsh -il'",
+  command = "",
 
   -- window
   title        = "HandyTerminal",
   heightFraction = 0.45,  -- open height as a fraction of the usable screen height
   minHeight    = 280,     -- px, floor for the open height
   maxHeight    = 560,     -- px, ceiling for the open height (0 = no ceiling)
-  parkGap      = 8,       -- px of extra off-screen travel so no edge peeks
+  parkGap      = 40,      -- px of extra off-screen travel; must clear the menu
+                          -- bar, or the parked window shows through it
 
   -- motion
-  slide        = 0.32,    -- seconds for the slide in / out
-  stepInterval = 0.008,   -- seconds between position writes (8ms ~ 125fps)
+  slide        = 0.35,    -- seconds for the slide in / out
+  stepInterval = 0.016,   -- seconds between position writes (16ms = 60fps).
+                          -- 8ms/125fps is nicer on an idle machine, but the
+                          -- frames get serviced late whenever the machine is
+                          -- busy (measured 3x late on a loaded system), so 60fps
+                          -- with time-based interpolation degrades gracefully.
   autoHideOnBlur = false, -- slide away when you click into another app
 
   -- input
@@ -142,11 +150,12 @@ local function watchForNewWindow(pid, tries)
   if found then
     if spawnTimer then spawnTimer:stop() spawnTimer = nil end
     trace("drop terminal is up; parking it off screen")
-    local g = geom(M.screen)
+    local g = geom(M.screen or found:screen())
     found:application():hide()
     found:setFrame({ x = g.x, y = g.park, w = g.w, h = g.h })
     M.state = "hidden"
-  elseif tries > 60 and spawnTimer then
+  elseif tries > 200 and spawnTimer then
+    -- 200 * 0.05s = 10s
     spawnTimer:stop()
     spawnTimer = nil
     trace("drop terminal never appeared")
@@ -155,17 +164,27 @@ end
 
 function M.spawn()
   local g = geom(M.screen)
+  -- The shell command.  Run the user's shell rc exactly once (see the config
+  -- comment: `zsh -lic 'exec zsh -il'` would source it twice).
+  local shell
+  if M.cfg.command == nil or M.cfg.command == "" then
+    shell = "-e /bin/zsh -i"
+  else
+    local frag = M.cfg.command .. "; exec /bin/zsh -i"
+    frag = frag:gsub("'", "'\\''")
+    shell = "-e /bin/zsh -ic '" .. frag .. "'"
+  end
   -- Launch detached on purpose: a process held in an hs.task object is killed
   -- when Hammerspoon reloads its config (the task object gets collected), which
   -- would throw the user's session away on every reload.  A plain backgrounded
   -- child survives reloads -- and even quitting Hammerspoon -- until it is
   -- killed or the machine reboots.
   local script = string.format(
-    "%s -o hide_window_decorations=yes -o shell_integration=no-title " ..
+    "cd ~; %s -o hide_window_decorations=yes -o shell_integration=no-title " ..
     "-o tab_bar_style=hidden -o confirm_os_window_close=0 -o remember_window_size=no " ..
-    "-o initial_window_width=%d -o initial_window_height=%d -T %q -e %s " ..
+    "-o initial_window_width=%d -o initial_window_height=%d -T %q %s " ..
     ">/dev/null 2>&1 & echo $!",
-    M.cfg.kitty, g.w, g.h, M.cfg.title, M.cfg.command)
+    M.cfg.kitty, g.w, g.h, M.cfg.title, shell)
   trace("spawning drop terminal")
   local out = hs.execute(script) or ""
   local pid = tonumber(out:match("%d+"))
@@ -173,7 +192,7 @@ function M.spawn()
     hs.settings.set(PID_KEY, pid)
     if not spawnTimer then
       local tries = 0
-      spawnTimer = hs.timer.doEvery(0.25, function()
+      spawnTimer = hs.timer.doEvery(0.05, function()
         tries = tries + 1
         watchForNewWindow(pid, tries)
       end)
@@ -245,6 +264,11 @@ function M.show()
   w:setFrame({ x = g.x, y = g.park, w = g.w, h = g.h })
   w:application():unhide()
   w:setFrame({ x = g.x, y = g.park, w = g.w, h = g.h })
+  -- Raise and focus *before* the slide: the drop has to be in front of whatever
+  -- is on screen while it travels, or it slides in behind the frontmost window
+  -- and looks chopped up.
+  w:raise()
+  w:focus()
   glide(w, g, g.park, g.top, M.cfg.slide, nil, function()
     M.state = "shown"
     if w and w:isVisible() then w:focus() end
@@ -262,13 +286,15 @@ function M.hide()
   local g = geom(M.screen or w:screen())
   M.state = "hiding"
   trace("hide: glide %d -> %d", g.top, g.park)
+  -- Hide the app only once the window is completely off the physical screen
+  -- (y + h <= 0, i.e. the bottom edge above row 0).  Hiding any earlier pops
+  -- the still-visible part out of existence; hiding later is pointless.
+  local travel = math.max(1, g.top - g.park)
   local hid = false
   glide(w, g, g.top, g.park, M.cfg.slide,
     function(r)
-      -- hide the app just before the end: the window is off-screen by then, so
-      -- the vanish is invisible -- and macOS never gets a settled off-screen
-      -- frame to snap back into view.
-      if not hid and r >= 0.96 then
+      local y = math.floor(g.top - travel * smooth(r) + 0.5)
+      if not hid and y + g.h <= 0 then
         hid = true
         w:application():hide()
       end
@@ -411,43 +437,32 @@ function M.debug()
     tostring(held), tostring(used), tostring(tap:isEnabled()))
 end
 
--- hold ` + scroll down, then hold ` + scroll up, using synthetic events
+-- hold ` + scroll down, then hold ` + scroll up, using synthetic events.
+-- NOTE: the key events must NOT be tagged with MQ -- the tap skips tagged
+-- events (that is how it ignores its own re-posted backtick), so a tagged press
+-- would never register as a hold.
 function M.selftest()
   local res = {}
   local function step(d, fn) hs.timer.doAfter(d, fn) end
+  local function tapKey(isDown)
+    local e = hs.eventtap.event.newKeyEvent({}, M.cfg.keycode, isDown)
+    e:post()
+  end
+  local function gesture(delta, at)
+    step(at, function()
+      tapKey(true)
+      step(0.05, function()
+        hs.eventtap.event.newScrollEvent({ 0, delta }, {}):post()
+      end)
+      step(0.15, function() tapKey(false) end)
+    end)
+  end
   res[#res + 1] = "start: " .. M.debug()
   M.hide()
-  step(0.9, function()
-    -- synthetic: hold ` + scroll down.
-    -- NOTE: do not tag these key events with MQ -- the tap skips tagged events
-    -- (that is how it ignores its own re-posted backtick), so a tagged press
-    -- would never register as a hold.
-    local kd = hs.eventtap.event.newKeyEvent({}, M.cfg.keycode, true)
-    kd:post()
-    step(0.05, function()
-      local sc = hs.eventtap.event.newScrollEvent({ 0, -10 }, {})
-      sc:post()
-    end)
-    step(0.15, function()
-      local ku = hs.eventtap.event.newKeyEvent({}, M.cfg.keycode, false)
-      ku:post()
-    end)
-  end)
-  step(1.9, function() res[#res + 1] = "after gesture-down: " .. M.debug() end)
-  step(2.1, function()
-    -- synthetic: hold ` + scroll up
-    local kd = hs.eventtap.event.newKeyEvent({}, M.cfg.keycode, true)
-    kd:post()
-    step(0.05, function()
-      local sc = hs.eventtap.event.newScrollEvent({ 0, 10 }, {})
-      sc:post()
-    end)
-    step(0.15, function()
-      local ku = hs.eventtap.event.newKeyEvent({}, M.cfg.keycode, false)
-      ku:post()
-    end)
-  end)
-  step(3.1, function()
+  gesture(-10, 0.9)
+  step(2.0, function() res[#res + 1] = "after gesture-down: " .. M.debug() end)
+  gesture(10, 2.2)
+  step(3.3, function()
     res[#res + 1] = "after gesture-up: " .. M.debug()
     M.selftestResult = res
     hs.printf("%s", "[handy_terminal] selftest: " .. table.concat(res, " | "))
