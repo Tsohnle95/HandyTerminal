@@ -1,0 +1,454 @@
+-- handy_terminal.lua -- a drop-down terminal that slides down from the top edge
+-- of the screen, for macOS (Hammerspoon + kitty).
+--
+--   hold ` + scroll down  -> the terminal slides down into view, focused
+--   hold ` + scroll up    -> it slides back up out of view
+--   tap ` alone           -> types a normal backtick
+--   cmd+alt+`             -> same as the scroll gesture (fallback toggle)
+--
+-- It is a plain kitty window running a normal login shell, so you can load
+-- whatever you like in it (run hermes, vim, htop...).  The session stays alive
+-- while the terminal is parked off-screen.
+--
+-- Configuration: edit M.cfg below, or create
+-- ~/.hammerspoon/handy_terminal_config.lua returning a table of overrides, e.g.
+--     return { command = "hermes", slide = 0.4 }
+--
+-- How the slide works (this is the interesting part; macOS fights you):
+--   * macOS refuses to keep a *settled* visible window above the top of the
+--     usable screen: it snaps the top edge back to the menu bar within ~0.5s of
+--     the window "arriving" somewhere.
+--   * A *partially* off-screen position IS accepted while position writes keep
+--     arriving faster than that snap-back check (we write every 8ms).
+--   * Only the AXFrame write path (hs.window:setFrame) is honoured for
+--     off-screen positions; AXPosition (hs.window:setTopLeft) is silently
+--     dropped for them.
+--   So: slide the window with a stream of setFrame() calls at a constant
+--   height.  Constant height also means kitty never has to re-layout or repaint
+--   its grid during the slide -> no flicker, no jank.
+
+local M = {}
+
+-- ------------------------------------------------------------------ config --
+M.cfg = {
+  -- Kitty binary and what to run inside the drop terminal.  This is a shell
+  -- fragment: change it to load whatever you want at startup, e.g.
+  --   command = "hermes"                        -- the agent, ready to chat
+  --   command = "exec /bin/zsh -il"             -- plain blank shell (default)
+  -- The login shell is used so that PATH entries from ~/.zshrc (like the
+  -- hermes CLI) are available.
+  kitty   = "/Applications/kitty.app/Contents/MacOS/kitty",
+  command = "/bin/zsh -lic 'cd ~; exec /bin/zsh -il'",
+
+  -- window
+  title        = "HandyTerminal",
+  heightFraction = 0.45,  -- open height as a fraction of the usable screen height
+  minHeight    = 280,     -- px, floor for the open height
+  maxHeight    = 560,     -- px, ceiling for the open height (0 = no ceiling)
+  parkGap      = 8,       -- px of extra off-screen travel so no edge peeks
+
+  -- motion
+  slide        = 0.32,    -- seconds for the slide in / out
+  stepInterval = 0.008,   -- seconds between position writes (8ms ~ 125fps)
+  autoHideOnBlur = false, -- slide away when you click into another app
+
+  -- input
+  keycode      = 50,      -- ` / ~ on a US layout
+  scrollThreshold = 1,    -- minimum scroll delta to count as a gesture
+  cooldown     = 0.30,    -- seconds; ignore further scrolls during a hold
+  flip         = false,   -- true if down/up feel inverted on your setup
+
+  -- which screen the drop lives on: "focused" (the screen of the window you are
+  -- working in), "mouse" (the screen under the pointer), "primary" (menu bar)
+  screen       = "focused",
+}
+
+-- user overrides: ~/.hammerspoon/handy_terminal_config.lua
+do
+  local path = (hs.configdir or (os.getenv("HOME") .. "/.hammerspoon")) .. "/handy_terminal_config.lua"
+  local ok, user = pcall(dofile, path)
+  if ok and type(user) == "table" then
+    for k, v in pairs(user) do M.cfg[k] = v end
+  end
+end
+
+local logger = hs.logger.new("handy_terminal", "info")
+local function trace(fmt, ...)
+  local s
+  if select("#", ...) > 0 then s = string.format(fmt, ...) else s = fmt end
+  M.trace[#M.trace + 1] = string.format("%.0f  %s", hs.timer.secondsSinceEpoch() % 100000, s)
+  while #M.trace > 200 do table.remove(M.trace, 1) end
+  logger.i(s)
+end
+M.trace = {}
+
+local PID_KEY = "handy_terminal_pid"
+local MQ = 0x48414E4459 -- "HANDY" marker for our own synthetic key events
+
+-- --------------------------------------------------------------- screen math --
+local isOurs -- forward declaration (assigned below)
+local function screenFor()
+  if M.cfg.screen == "mouse" then
+    return hs.mouse.getCurrentScreen() or hs.screen.mainScreen()
+  elseif M.cfg.screen == "primary" then
+    return hs.screen.primaryScreen() or hs.screen.mainScreen()
+  end
+  local w = hs.window.focusedWindow()
+  if w and not isOurs(w) then
+    local s = w:screen()
+    if s then return s end
+  end
+  -- nothing useful to follow: stay where we already are, else follow the mouse
+  return M.screen or hs.mouse.getCurrentScreen() or hs.screen.mainScreen()
+end
+
+-- the drop hangs from the top of the usable area (below the menu bar) and spans
+-- the full width of the display
+local function geom(scr)
+  scr = scr or screenFor()
+  local full, usable = scr:fullFrame(), scr:frame()
+  local h = math.floor(usable.h * M.cfg.heightFraction)
+  h = math.max(h, M.cfg.minHeight)
+  if M.cfg.maxHeight and M.cfg.maxHeight > 0 then h = math.min(h, M.cfg.maxHeight) end
+  local top = usable.y
+  local park = top - h - M.cfg.parkGap
+  return { x = full.x, w = full.w, h = h, top = top, park = park }
+end
+
+-- ------------------------------------------------------------ the terminal --
+function isOurs(w)
+  local pid = hs.settings.get(PID_KEY)
+  local a = w and w:application()
+  return (a and pid and a:pid() == pid) and true or false
+end
+
+local function findWindow()
+  local pid = hs.settings.get(PID_KEY)
+  if not pid then return nil end
+  for _, w in ipairs(hs.window.allWindows()) do
+    local a = w:application()
+    if a and a:pid() == pid then return w end
+  end
+end
+
+local spawnTimer
+local function watchForNewWindow(pid, tries)
+  tries = tries or 0
+  local found
+  for _, w in ipairs(hs.window.allWindows()) do
+    local a = w:application()
+    if a and a:pid() == pid then found = w break end
+  end
+  if found then
+    if spawnTimer then spawnTimer:stop() spawnTimer = nil end
+    trace("drop terminal is up; parking it off screen")
+    local g = geom(M.screen)
+    found:application():hide()
+    found:setFrame({ x = g.x, y = g.park, w = g.w, h = g.h })
+    M.state = "hidden"
+  elseif tries > 60 and spawnTimer then
+    spawnTimer:stop()
+    spawnTimer = nil
+    trace("drop terminal never appeared")
+  end
+end
+
+function M.spawn()
+  local g = geom(M.screen)
+  local cmd = string.format(
+    "exec %s -o hide_window_decorations=yes -o shell_integration=no-title " ..
+    "-o tab_bar_style=hidden -o confirm_os_window_close=0 -o remember_window_size=no " ..
+    "-o initial_window_width=%d -o initial_window_height=%d -T %q -e %s",
+    M.cfg.kitty, g.w, g.h, M.cfg.title, M.cfg.command)
+  trace("spawning drop terminal")
+  local task = hs.task.new("/bin/zsh", function() end, { "-lic", cmd })
+  task:start()
+  local pid = task:pid()
+  if pid then
+    hs.settings.set(PID_KEY, pid)
+    if not spawnTimer then
+      local tries = 0
+      spawnTimer = hs.timer.doEvery(0.25, function()
+        tries = tries + 1
+        watchForNewWindow(pid, tries)
+      end)
+    end
+  end
+end
+
+function M.kill()
+  local pid = hs.settings.get(PID_KEY)
+  if pid then
+    trace("killing drop terminal pid %d", pid)
+    os.execute("kill " .. pid .. " 2>/dev/null")
+  end
+  hs.settings.set(PID_KEY, nil)
+end
+
+-- -------------------------------------------------------------- the glide --
+local smooth = function(t) return t * t * (3 - 2 * t) end
+
+-- Slide the window from y0 to y1 over `dur` seconds, writing the full frame
+-- every stepInterval.  Constant height => no terminal relayout, no repaint.
+-- onTick(r) is called with the 0..1 progress; onDone() at the end.
+local function glide(w, g, y0, y1, dur, onTick, onDone)
+  local t0 = hs.timer.secondsSinceEpoch()
+  local tm
+  tm = hs.timer.new(M.cfg.stepInterval, function()
+    local e = hs.timer.secondsSinceEpoch() - t0
+    local r = math.min(1, e / dur)
+    local y = math.floor(y0 + (y1 - y0) * smooth(r) + 0.5)
+    -- setFrame (AXFrame) is the write path macOS honours for off-screen
+    -- positions; setTopLeft is silently dropped for them.
+    w:setFrame({ x = g.x, y = y, w = g.w, h = g.h })
+    if onTick then onTick(r) end
+    if r >= 1 then
+      tm:stop()
+      if onDone then onDone() end
+    end
+  end)
+  tm:start()
+  M.timer = tm
+  return tm
+end
+
+local function stopGlide()
+  if M.timer then pcall(function() M.timer:stop() end) M.timer = nil end
+end
+
+-- ------------------------------------------------------------------ states --
+M.state = "hidden"          -- hidden | showing | shown | hiding
+M.screen = nil              -- screen the drop lives on (remembered at show time)
+M.prevWindow = nil          -- to restore focus after a retract
+
+function M.show()
+  if M.state == "shown" or M.state == "showing" then return end
+  local w = findWindow()
+  if not w then
+    M.spawn()
+    return
+  end
+  stopGlide()
+  local scr = screenFor()
+  local g = geom(scr)
+  M.screen = scr
+  M.state = "showing"
+  -- remember where focus was, so we can hand it back on retract
+  local focused = hs.window.focusedWindow()
+  if focused and not isOurs(focused) then M.prevWindow = focused end
+  trace("show: glide %d -> %d", g.park, g.top)
+  w:setFrame({ x = g.x, y = g.park, w = g.w, h = g.h })
+  w:application():unhide()
+  w:setFrame({ x = g.x, y = g.park, w = g.w, h = g.h })
+  glide(w, g, g.park, g.top, M.cfg.slide, nil, function()
+    M.state = "shown"
+    if w and w:isVisible() then w:focus() end
+    trace("shown")
+  end)
+end
+
+function M.hide()
+  if M.state == "hidden" or M.state == "hiding" then return end
+  local w = findWindow()
+  if not w then M.state = "hidden" return end
+  stopGlide()
+  -- always use the screen we were shown on: by the time this runs the window is
+  -- off-screen and w:screen() would report a different display
+  local g = geom(M.screen or w:screen())
+  M.state = "hiding"
+  trace("hide: glide %d -> %d", g.top, g.park)
+  local hid = false
+  glide(w, g, g.top, g.park, M.cfg.slide,
+    function(r)
+      -- hide the app just before the end: the window is off-screen by then, so
+      -- the vanish is invisible -- and macOS never gets a settled off-screen
+      -- frame to snap back into view.
+      if not hid and r >= 0.96 then
+        hid = true
+        w:application():hide()
+      end
+    end,
+    function()
+      M.state = "hidden"
+      if w and not hid then w:application():hide() end
+      w:setFrame({ x = g.x, y = g.park, w = g.w, h = g.h })
+      local pw = M.prevWindow
+      M.prevWindow = nil
+      if pw then
+        pcall(function()
+          if pw:isVisible() then pw:focus() else pw:application():activate() end
+        end)
+      end
+      trace("hidden")
+    end)
+end
+
+function M.toggle()
+  if M.state == "shown" or M.state == "showing" then M.hide() else M.show() end
+end
+
+-- ------------------------------------------------------- keep the OS honest --
+-- macOS re-applies the on-screen constraint to a *settled* window it thinks is
+-- off screen; keep the parked window hidden and parked.
+local function watchdog()
+  if M.state ~= "hidden" then return end
+  local w = findWindow()
+  if not w then
+    if not hs.settings.get(PID_KEY) then M.spawn() end
+    return
+  end
+  local app = w:application()
+  if app and not app:isHidden() then app:hide() end
+  local g = geom(M.screen or w:screen())
+  local f = w:frame()
+  if math.abs(f.y - g.park) > 2 or math.abs(f.h - g.h) > 2 or math.abs(f.x - g.x) > 2 then
+    w:setFrame({ x = g.x, y = g.park, w = g.w, h = g.h })
+  end
+end
+
+-- ------------------------------------------------------------------ input ---
+local D = hs.eventtap.event.types
+local held, used, heldFlags, lastAction = false, false, {}, 0
+
+local function postBacktick()
+  local ev = hs.eventtap.event.newKeyEvent(heldFlags, M.cfg.keycode, true)
+  ev:setProperty(hs.eventtap.event.properties.eventSourceUserData, MQ)
+  ev:post()
+  local up = hs.eventtap.event.newKeyEvent(heldFlags, M.cfg.keycode, false)
+  up:setProperty(hs.eventtap.event.properties.eventSourceUserData, MQ)
+  up:post()
+end
+
+local function isOurs2(e)
+  local v = e:getProperty(hs.eventtap.event.properties.eventSourceUserData)
+  return v == MQ
+end
+
+local tap = hs.eventtap.new({ D.keyDown, D.keyUp, D.scrollWheel, D.tapDisabledByTimeout }, function(e)
+  local t = e:getType()
+  if t == D.tapDisabledByTimeout then
+    tap:start()
+    return false
+  end
+  if t == D.keyDown or t == D.keyUp then
+    if e:getKeyCode() ~= M.cfg.keycode then return false end
+    if isOurs2(e) then return false end
+    local flags = e:getFlags()
+    if flags.cmd or flags.ctrl or flags.alt or flags.fn then return false end
+    if t == D.keyDown then
+      if e:getProperty(hs.eventtap.event.properties.keyboardEventAutorepeat) == 1 then
+        return true -- swallow repeats while held
+      end
+      held, used = true, false
+      heldFlags = { shift = flags.shift or nil }
+      return true
+    else
+      if not held then return true end
+      held = false
+      if not used then postBacktick() end
+      return true
+    end
+  end
+  if t == D.scrollWheel then
+    if not held then return false end
+    used = true
+    local now = hs.timer.secondsSinceEpoch()
+    if now - lastAction < M.cfg.cooldown then return true end
+    local idx = hs.eventtap.event.properties
+    local pd = e:getProperty(idx.scrollWheelEventPointDeltaAxis1) or 0
+    local ld = e:getProperty(idx.scrollWheelEventDeltaAxis1) or 0
+    local d = (pd ~= 0) and pd or ld
+    if math.abs(d) < M.cfg.scrollThreshold then return true end
+    local down = (d < 0)  -- negative = content scrolls down (natural on trackpads)
+    if M.cfg.flip then down = not down end
+    lastAction = now
+    M.lastScroll = { pd = pd, ld = ld, down = down }
+    if down then M.show() else M.hide() end
+    return true -- swallow the scroll so the app underneath does not move
+  end
+  return false
+end)
+tap:start()
+
+-- re-arm the tap if the system disables it
+hs.timer.doEvery(5, function()
+  if not tap:isEnabled() then tap:start() end
+end)
+M.tap = tap
+
+-- --------------------------------------------------------------- niceties ---
+if M.cfg.autoHideOnBlur then
+  local wf = hs.window.filter.new(false):setAppFilter("kitty", {})
+  wf:subscribe(hs.window.filter.windowUnfocused, function(win)
+    if win and isOurs(win) and M.state == "shown" then M.hide() end
+  end)
+end
+
+M.hotkey = hs.hotkey.bind({ "cmd", "alt" }, "`", function() M.toggle() end)
+hs.autoLaunch(true)
+hs.timer.doEvery(5, watchdog)
+
+-- first run: make sure the terminal exists and is parked (invisible)
+hs.timer.doAfter(1.0, function()
+  local w = findWindow()
+  if not w then M.spawn() end
+end)
+
+-- ------------------------------------------------------------------ debug ---
+function M.debug()
+  local w = findWindow()
+  local f = w and w:frame() or nil
+  return string.format("state=%s visible=%s pid=%s frame=%s wpressed=%s used=%s tap=%s",
+    M.state,
+    tostring(w and w:isVisible()),
+    tostring(hs.settings.get(PID_KEY)),
+    f and string.format("%.0f,%.0f %.0fx%.0f", f.x, f.y, f.w, f.h) or "-",
+    tostring(held), tostring(used), tostring(tap:isEnabled()))
+end
+
+-- hold ` + scroll down, then hold ` + scroll up, using synthetic events
+function M.selftest()
+  local res = {}
+  local function step(d, fn) hs.timer.doAfter(d, fn) end
+  res[#res + 1] = "start: " .. M.debug()
+  M.hide()
+  step(0.9, function()
+    -- synthetic: hold ` + scroll down
+    local kd = hs.eventtap.event.newKeyEvent({}, M.cfg.keycode, true)
+    kd:setProperty(hs.eventtap.event.properties.eventSourceUserData, MQ)
+    kd:post()
+    step(0.05, function()
+      local sc = hs.eventtap.event.newScrollEvent({ 0, -10 }, {})
+      sc:post()
+    end)
+    step(0.15, function()
+      local ku = hs.eventtap.event.newKeyEvent({}, M.cfg.keycode, false)
+      ku:setProperty(hs.eventtap.event.properties.eventSourceUserData, MQ)
+      ku:post()
+    end)
+  end)
+  step(1.9, function() res[#res + 1] = "after gesture-down: " .. M.debug() end)
+  step(2.1, function()
+    -- synthetic: hold ` + scroll up
+    local kd = hs.eventtap.event.newKeyEvent({}, M.cfg.keycode, true)
+    kd:setProperty(hs.eventtap.event.properties.eventSourceUserData, MQ)
+    kd:post()
+    step(0.05, function()
+      local sc = hs.eventtap.event.newScrollEvent({ 0, 10 }, {})
+      sc:post()
+    end)
+    step(0.15, function()
+      local ku = hs.eventtap.event.newKeyEvent({}, M.cfg.keycode, false)
+      ku:setProperty(hs.eventtap.event.properties.eventSourceUserData, MQ)
+      ku:post()
+    end)
+  end)
+  step(3.1, function()
+    res[#res + 1] = "after gesture-up: " .. M.debug()
+    M.selftestResult = res
+    hs.printf("%s", "[handy_terminal] selftest: " .. table.concat(res, " | "))
+  end)
+  return res
+end
+
+return M
