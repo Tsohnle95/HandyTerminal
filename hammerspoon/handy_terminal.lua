@@ -155,15 +155,20 @@ end
 
 function M.spawn()
   local g = geom(M.screen)
-  local cmd = string.format(
-    "exec %s -o hide_window_decorations=yes -o shell_integration=no-title " ..
+  -- Launch detached on purpose: a process held in an hs.task object is killed
+  -- when Hammerspoon reloads its config (the task object gets collected), which
+  -- would throw the user's session away on every reload.  A plain backgrounded
+  -- child survives reloads -- and even quitting Hammerspoon -- until it is
+  -- killed or the machine reboots.
+  local script = string.format(
+    "%s -o hide_window_decorations=yes -o shell_integration=no-title " ..
     "-o tab_bar_style=hidden -o confirm_os_window_close=0 -o remember_window_size=no " ..
-    "-o initial_window_width=%d -o initial_window_height=%d -T %q -e %s",
+    "-o initial_window_width=%d -o initial_window_height=%d -T %q -e %s " ..
+    ">/dev/null 2>&1 & echo $!",
     M.cfg.kitty, g.w, g.h, M.cfg.title, M.cfg.command)
   trace("spawning drop terminal")
-  local task = hs.task.new("/bin/zsh", function() end, { "-lic", cmd })
-  task:start()
-  local pid = task:pid()
+  local out = hs.execute(script) or ""
+  local pid = tonumber(out:match("%d+"))
   if pid then
     hs.settings.set(PID_KEY, pid)
     if not spawnTimer then
