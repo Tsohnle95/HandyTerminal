@@ -1,50 +1,66 @@
--- handy_terminal.lua -- a drop-down terminal that slides down from the top edge
--- of the screen, for macOS (Hammerspoon).  The panel runs the Hermes CLI in a
--- plain Terminal.app window.
+-- handy_terminal.lua -- a drop-down terminal for macOS, for Hammerspoon.
 --
---   hold ` + scroll down  -> the panel slides down into view, focused
---   hold ` + scroll up    -> it slides back up out of view
---   tap ` alone           -> types a normal backtick
---   cmd+alt+`             -> same as the scroll gesture (fallback toggle)
+--   hold ` + scroll down    -> the terminal slides down from the top edge
+--   hold ` + scroll up      -> it slides back up out of view
+--   tap ` alone             -> types a normal backtick
+--   cmd+alt+`               -> same as the scroll gesture (fallback toggle)
+--
+-- The panel is a real Terminal.app window running M.cfg.command in the
+-- window's own shell.  It survives being parked: pull it down, use it, send it
+-- back up, and the session is waiting exactly as you left it.
+--
+-- ---------------------------------------------------------------------------
+-- ARCHITECTURE (v4 -- rebuilt for smoothness; read this before editing)
+--
+-- * Motion is a HEIGHT reveal with the top edge pinned below the menu bar.
+--   macOS never displays a visible window above the usable-area top, so a
+--   translation slide is impossible; the window grows/shrinks instead.
+--
+-- * EVERY frame write is INSTANT: all setFrame calls pass an explicit duration
+--   of 0.  Hammerspoon's default (hs.window.animationDuration = 0.2s) makes
+--   each setFrame run its own 0.2s easing animation which the next write
+--   cancels and restarts -- at 60fps that is 30+ overlapping animations per
+--   slide: the window smears, lags, teleports and never lands.  We also set
+--   hs.window.animationDuration = 0 globally as a second line of defence.
+--
+-- * Terminal quantizes its window height to whole character ROWS (measured
+--   step ~15-16px, floor ~124-160px depending on profile and display scale).
+--   Writing arbitrary pixel heights gets rounded by the app, which makes the
+--   motion an uneven staircase.  So the module MEASURES the row lattice
+--   (floor + step, per screen -- display scale changes row pixels) while the
+--   window is hidden, and animates in exact lattice values only: every write
+--   is a clean row step, evenly spaced, landing exactly on the open height
+--   and exactly on the floor.
+--
+-- * Screen changes are SNAPPED, never animated: when the panel opens on a new
+--   monitor the window is moved to the target geometry in one instant write
+--   while the app is still hidden (invisible), and the visible glide only
+--   ever changes the height.  No diagonal travel, ever.
+--
+-- * The app is only ever hidden when every visible window in it is the
+--   drop's.  If you (or anything else) open another Terminal window, the
+--   module will not sweep or hide it; the drop parks without the app hide.
+--
+-- * The gesture path does no logging and no system-wide window sweeps: all
+--   window lookups are scoped to the drop's own app (a cached object), the
+--   watchdog does cheap reads, and trace() keeps to an in-memory ring.
+--
+-- * EVERY timer is retained in `keep`.  An unreferenced hs.timer object can be
+--   garbage collected and then simply stops firing -- measured: a 5s watchdog
+--   died silently after ~45s.  Use after()/every() below, never the bare
+--   hs.timer calls.
 --
 -- Why Terminal.app and not kitty: making the panel "gone" works by hiding its
--- whole application, so the panel has to own its app.  With kitty the panel
--- shared the terminal app the user works in: a "New Window" opened from inside
--- the drop landed in the drop's kitty instance, so parking the panel swept the
--- new window away with it, and closing it left the panel showing a blank
--- surface.  Terminal.app is otherwise unused here, so the drop can own it
--- without ever touching the user's kitty windows.  (Point `app` at another
--- terminal in the config if that changes; the module only ever manipulates the
--- window whose title matches `title` -- a window it spawned is identified by
--- id even before its title lands, and a lone window with no readable title is
--- treated as ours as a last resort.)
---
--- How the slide works (this is the interesting part; macOS fights you):
---   * macOS never *displays* a visible window above the top of the usable
---     area: it silently pins the top edge to the menu bar.  Writes that move a
---     window above that line are honoured by the accessibility frame while the
---     screen shows nothing (measured: 124 frames of motion, 0px of visible
---     movement) -- so a translation "slide" just appears.
---   * All motion therefore happens in legal geometry: the top edge stays
---     pinned just below the menu bar and the HEIGHT animates from the
---     collapsed sliver to the open height.
---   * The frames come from a 60fps timer advancing by wall-clock time, capped
---     at maxStep per frame, so a loaded machine slows the slide instead of
---     collapsing it into one jump.  The app is hidden only after a retract has
---     finished: "away" is then really gone, and the way back starts from a
---     legal on-screen sliver with nothing to fight.
---   * Every app clamps its own smallest window (kitty refused below 24px;
---     Terminal sits higher).  After the first park the module measures what the
---     app actually accepted and uses that as the collapsed height from then on.
---   * The drop is born at full height and hidden immediately, so the command
---     (your shell startup, then the agent) starts in a full-height grid; it is
---     parked to the sliver only once it has settled.  Spawned one row tall,
---     the startup output scrolls away and the first reveal shows an empty panel
---     with a lone prompt line.
+-- whole application, so the panel has to own its app.  Terminal.app is
+-- otherwise unused here, so the drop can own it without ever touching any
+-- other terminal's windows.  (Point `app` at another terminal in the config
+-- if that changes; the module only ever manipulates the window whose title
+-- matches `title` -- a window it spawned is identified by id even before its
+-- title lands, and a lone window with no readable title is treated as ours
+-- as a last resort.)
 --
 -- Configuration: edit M.cfg below, or create
--- ~/.hammerspoon/handy_terminal_config.lua returning a table of overrides, e.g.
---     return { command = "hermes --continue", slide = 0.4 }
+-- ~/.hammerspoon/handy_terminal_config.lua returning a table of overrides.
 
 local M = {}
 
@@ -62,26 +78,16 @@ M.cfg = {
   heightFraction = 0.45,  -- open height as a fraction of the usable screen height
   minHeight    = 280,     -- px, floor for the open height
   maxHeight    = 560,     -- px, ceiling for the open height (0 = no ceiling)
-  collapsedHeight = 24,   -- px, starting guess for the height when "away".
-                          -- The real floor is measured after the first park
-                          -- (apps clamp their windows) and used from then on.
-                          -- The window is never parked above the screen:
-                          -- macOS does not display a visible window above the
-                          -- usable area, so all motion is this height reveal
-                          -- with the top edge pinned below the menu bar.
+  collapsedHeight = 24,   -- px, first-run guess; the real floor is measured
 
   -- motion
   slide        = 0.50,    -- seconds for the slide in / out
-  stepInterval = 0.016,   -- seconds between position writes (16ms = 60fps).
-                          -- 8ms/125fps is nicer on an idle machine, but the
-                          -- frames get serviced late whenever the machine is
-                          -- busy (measured 3x late on a loaded system), so 60fps
-                          -- with time-based interpolation degrades gracefully.
+  stepInterval = 0.016,   -- glide tick (16ms = 60fps).  Writes are skipped
+                          -- when the lattice value has not changed, so the
+                          -- real write cadence is about one per row step.
   maxStep      = 0.08,    -- never advance more than this fraction of the slide
-                          -- in one frame.  A late timer callback then makes the
-                          -- slide slower instead of collapsing it into a single
-                          -- jump (which looks like "it doesn't slide, it just
-                          -- appears").
+                          -- in one frame: a loaded machine slows the slide
+                          -- instead of collapsing it into a jump.
   autoHideOnBlur = false, -- slide away when you click into another app
 
   -- input
@@ -90,9 +96,14 @@ M.cfg = {
   cooldown     = 0.30,    -- seconds; ignore further scrolls during a hold
   flip         = false,   -- true if down/up feel inverted on your setup
 
-  -- which screen the drop lives on: "focused" (the screen of the window you are
-  -- working in), "mouse" (the screen under the pointer), "primary" (menu bar)
+  -- which screen the drop lives on: "focused" (the screen of the window you
+  -- are working in), "mouse" (the screen under the pointer), "primary" (menu
+  -- bar screen)
   screen       = "focused",
+
+  -- diagnostics (leave off for daily use)
+  frameTrace   = false,   -- record per-frame write+readback during glides
+  logDebug     = false,   -- also write trace lines to the system log
 }
 
 -- user overrides: ~/.hammerspoon/handy_terminal_config.lua
@@ -104,21 +115,117 @@ do
   end
 end
 
+-- No hs.window operation may animate on its own: every visible frame is
+-- written explicitly by the glide.  (See ARCHITECTURE above.)
+hs.window.animationDuration = 0
+
 local logger = hs.logger.new("handy_terminal", "info")
 local function trace(fmt, ...)
   local s
   if select("#", ...) > 0 then s = string.format(fmt, ...) else s = fmt end
   M.trace[#M.trace + 1] = string.format("%.0f  %s", hs.timer.secondsSinceEpoch() % 100000, s)
   while #M.trace > 200 do table.remove(M.trace, 1) end
-  logger.i(s)
+  if M.cfg.logDebug then logger.i(s) end
 end
 M.trace = {}
 
 local MQ = 0x48414E4459 -- "HANDY" marker for our own synthetic key events
 local SPAWN_KEY = "handy_terminal_last_spawn"
+local LATTICE_KEY = "handy_terminal_lattice"
+
+-- Retained timer helpers.  An unreferenced hs.timer object can be garbage
+-- collected and then simply stops firing (measured: the 5s watchdog died
+-- silently after ~45s).  Every timer the module creates is anchored in `keep`
+-- until it fires (one-shots) or for the life of the config (repeating).
+local keep = {}
+local function after(d, fn)
+  local t
+  t = hs.timer.doAfter(d, function() keep[t] = nil fn() end)
+  keep[t] = true
+  return t
+end
+local function every(d, fn)
+  local t = hs.timer.doEvery(d, fn)
+  keep[t] = true
+  return t
+end
+
+-- ------------------------------------------------------- app-scoped helpers --
+-- hs.window.allWindows() is a SYSTEM-WIDE accessibility sweep (tens to
+-- hundreds of ms on a busy machine).  Everything here works from the drop's
+-- own application object instead: a handful of windows, sub-millisecond.
+local appCache
+local function currentApp()
+  if appCache then
+    local ok, running = pcall(function() return appCache:isRunning() end)
+    if ok and running then return appCache end
+    appCache = nil
+  end
+  appCache = hs.application.get(M.cfg.app)
+  return appCache
+end
+
+local function appWindows()
+  local app = currentApp()
+  if not app then return {} end
+  local ok, wins = pcall(function() return app:allWindows() end)
+  return (ok and wins) or {}
+end
+
+function isOurs(w)
+  if not w then return false end
+  local a = w:application()
+  if not a or a:name() ~= M.cfg.app then return false end
+  local ok, t = pcall(function() return w:title() end)
+  local readable = ok and type(t) == "string" and t ~= ""
+  if readable then return t:find(M.cfg.title, 1, true) ~= nil end
+  -- Fallback, title unreadable: the drop owns this app, so when the app has
+  -- exactly one window that window is ours -- a first-run consent prompt can
+  -- hold the title-setting Apple Event's reply hostage for a long time while
+  -- the window it created already exists on screen.  Only for an *unreadable*
+  -- title: a readable foreign title must never be adopted (it is almost
+  -- always a window you opened yourself).
+  local wins
+  local ok2 = pcall(function() wins = a:allWindows() end)
+  return (ok2 and wins and #wins == 1) and true or false
+end
+
+-- true when the app has a VISIBLE window that is not ours; minimized foreign
+-- windows do not count (hiding the app leaves them minimized and unharmed)
+local function foreignVisible(app, ours)
+  local ok, wins = pcall(function() return app:allWindows() end)
+  if not ok or not wins then return true end -- unknown: stay conservative
+  for _, x in ipairs(wins) do
+    if not isOurs(x) and x ~= ours then
+      local okm, min = pcall(function() return x:isMinimized() end)
+      if not okm then min = false end
+      if not min then
+        local okv, vis = pcall(function() return x:isVisible() end)
+        if not okv then vis = true end
+        if vis then return true end
+      end
+    end
+  end
+  return false
+end
+
+-- Hide the drop's application -- but only when nothing of the user's is
+-- visible inside it, so a terminal window opened by anything else is never
+-- swept away.  Returns true when the app ends up hidden (the hide itself is
+-- asynchronous: AXHidden settles a moment after the call).
+local function hideAppIfOurs(app, ours)
+  if not app then return false end
+  local okh, h = pcall(function() return app:isHidden() end)
+  if okh and h then return true end
+  if foreignVisible(app, ours) then
+    trace("not hiding %s: a foreign window is visible", M.cfg.app)
+    return false
+  end
+  pcall(function() app:hide() end)
+  return true
+end
 
 -- --------------------------------------------------------------- screen math --
-local isOurs -- forward declaration (assigned below)
 local function screenFor()
   if M.cfg.screen == "mouse" then
     return hs.mouse.getCurrentScreen() or hs.screen.mainScreen()
@@ -134,52 +241,97 @@ local function screenFor()
   return M.screen or hs.mouse.getCurrentScreen() or hs.screen.mainScreen()
 end
 
--- the drop hangs from the top of the usable area (below the menu bar) and spans
--- the full width of the display
+-- The 5s watchdog and the hold key keep a fresh answer in M.screenHint so the
+-- slide can start without an accessibility query in front of it.
+local function freshScreen()
+  local now = hs.timer.secondsSinceEpoch()
+  if M.screenHint and M.hintAt and (now - M.hintAt) <= 1.5 then return M.screenHint end
+  M.screenHint, M.hintAt = screenFor(), now
+  return M.screenHint
+end
+
+-- the drop hangs from the top of the usable area (below the menu bar) and
+-- spans the full width of the display
 local function geom(scr)
-  scr = scr or screenFor()
+  scr = scr or freshScreen()
   local full, usable = scr:fullFrame(), scr:frame()
   local openH = math.floor(usable.h * M.cfg.heightFraction)
   openH = math.max(openH, M.cfg.minHeight)
   if M.cfg.maxHeight and M.cfg.maxHeight > 0 then openH = math.min(openH, M.cfg.maxHeight) end
-  local top = usable.y
-  return { x = full.x, w = full.w, top = top, openH = openH,
-           collapsedH = M.collapsedActual or math.max(1, M.cfg.collapsedHeight or 3) }
+  local L = M.lattice[tostring(scr:id())]
+  return { x = full.x, w = full.w, top = usable.y, openH = openH,
+           lat = L, collapsedH = (L and L.floor) or math.max(1, M.cfg.collapsedHeight or 3) }
+end
+
+-- ------------------------------------------------------------- row lattice ---
+-- Terminal snaps window height to whole character rows.  The lattice is
+-- {floor, step}: floor = the smallest height the app accepts, step = one row.
+-- Measured empirically while the window is hidden (invisible), cached per
+-- screen (display scale changes row pixels), refreshed at every park.
+M.lattice = {}
+do
+  local ok, saved = pcall(function() return hs.settings.get(LATTICE_KEY) end)
+  if ok and type(saved) == "table" then M.lattice = saved end
+end
+
+local function saveLattice()
+  pcall(function() hs.settings.set(LATTICE_KEY, M.lattice) end)
+end
+
+-- Probe the lattice for `w` on screen `scr`.  Call only while the window is
+-- parked/hidden: it writes and reads the frame a few dozen times.
+local function probeLattice(scr, w)
+  local key = scr and scr:id() and tostring(scr:id()) or "?"
+  local full, usable = scr:fullFrame(), scr:frame()
+  local x, top, wd = full.x, usable.y, full.w
+  local function req(h)
+    w:setFrame({ x = x, y = top, w = wd, h = h }, 0)
+    local f = w:frame()
+    return (f and f.h) or h
+  end
+  local floor = req(1)                -- app clamps to its own minimum
+  local step, base
+  local last = floor
+  for i = 1, 40 do
+    local v = req(floor + i)
+    if v ~= last then
+      step = v - last
+      base = last
+      break
+    end
+    last = v
+  end
+  if not step or step <= 0 then step = 16 end -- not found: safe fallback
+  local L = { floor = floor, step = step, base = base or floor, at = os.time() }
+  M.lattice[key] = L
+  saveLattice()
+  req(floor)
+  trace("lattice %s: floor=%d step=%d", key, floor, step)
+  return L
+end
+
+local function latticeFor(scr)
+  return scr and scr:id() and M.lattice[tostring(scr:id())] or nil
+end
+
+-- snap a requested height to the nearest lattice value (clamped to fit)
+local function snapH(L, h, lo, hi)
+  if not (L and L.step and L.step > 0) then return h end
+  local k = math.floor((h - L.floor) / L.step + 0.5)
+  local v = L.floor + k * L.step
+  if v < lo then v = lo elseif v > hi then v = hi end
+  return v
 end
 
 -- ------------------------------------------------------------ the terminal --
-function isOurs(w)
-  if not w then return false end
-  local a = w:application()
-  if not a or a:name() ~= M.cfg.app then return false end
-  local ok, t = pcall(function() return w:title() end)
-  local readable = ok and type(t) == "string" and t ~= ""
-  if readable then return t:find(M.cfg.title, 1, true) ~= nil end
-  -- Fallback, title unreadable: the drop owns this app, so when the app has
-  -- exactly one window that window is ours -- a first-run consent prompt can
-  -- hold the title-setting Apple Event's reply hostage for a long time while
-  -- the window it created already exists on screen.  Only for an *unreadable*
-  -- title, though: a readable title that does not match is almost always a
-  -- window the user opened themselves, and adopting it would park and hide
-  -- their session.  (Spawned windows are adopted by window id, so they do not
-  -- depend on this branch.)
-  local wins
-  local ok2 = pcall(function() wins = a:allWindows() end)
-  return (ok2 and wins and #wins == 1) and true or false
-end
-
 local cache
 local spawnBefore -- window ids present just before our last spawn
 local function findWindow()
-  -- hs.window.allWindows() is a system-wide accessibility sweep (tens to
-  -- hundreds of ms on a busy machine) and this runs inside show()/hide()/the
-  -- watchdog, i.e. exactly when the slide must start.  Cache the window object;
-  -- a closed or replaced window is caught by the cheap check below.
   if cache then
     local ok, alive = pcall(function() return cache:frame() ~= nil and isOurs(cache) end)
     if ok and alive then return cache end
   end
-  for _, w in ipairs(hs.window.allWindows()) do
+  for _, w in ipairs(appWindows()) do
     if isOurs(w) then cache = w return w end
   end
   cache = nil
@@ -193,53 +345,48 @@ local spawnTimer
 local function watchForNewWindow(tries)
   tries = tries or 0
   local found, newborn
-  for _, w in ipairs(hs.window.allWindows()) do
+  for _, w in ipairs(appWindows()) do
     if not newborn then
-      local app = w:application()
-      if app and app:name() == M.cfg.app then
-        local okid, id = pcall(function() return w:id() end)
-        if okid and spawnBefore and id and not spawnBefore[id] then newborn = w end
-      end
+      local okid, id = pcall(function() return w:id() end)
+      if okid and spawnBefore and id and not spawnBefore[id] then newborn = w end
     end
     if not found and isOurs(w) then found = w end
   end
-  -- A window that did not exist before the spawn is the newborn: adopt it by
-  -- id, which works even while its custom title has not landed yet.
   found = newborn or found
   if found then
     if spawnTimer then spawnTimer:stop() spawnTimer = nil end
     spawnBefore = nil
     cache = found
-    local g = geom(M.screen or M.screenHint or screenFor())
+    local gm = geom(M.screen or M.screenHint or screenFor())
     -- Hide the app right away (the window is invisible from here on), then
     -- give the window its full size so the command starts in a full-height
     -- grid.  Park to the sliver only after it has settled: spawned one row
     -- tall, the startup output scrolls away and the reveal shows nothing.
-    found:application():hide()
-    found:setFrame({ x = g.x, y = g.top, w = g.w, h = g.openH })
+    hideAppIfOurs(found:application(), found)
+    found:setFrame({ x = gm.x, y = gm.top, w = gm.w, h = gm.openH }, 0)
     trace("drop terminal is up; settling before parking")
-    hs.timer.doAfter(2.0, function()
+    after(2.0, function()
       if M.state == "hidden" then
-        found:setFrame({ x = g.x, y = g.top, w = g.w, h = g.openH })
+        found:setFrame({ x = gm.x, y = gm.top, w = gm.w, h = gm.openH }, 0)
       end
     end)
     -- Park only after the command has settled: a TUI cold start takes a few
-    -- seconds and it should finish that at full size, not mid-shrink.
-    hs.timer.doAfter(6.0, function()
-      if M.state == "hidden" then
-        found:setFrame({ x = g.x, y = g.top, w = g.w, h = g.collapsedH })
-        -- The app clamps to its own minimum; read the result back a beat
-        -- later, because a frame read taken immediately after the write can
-        -- still return the value we asked for while the clamp lands after it.
-        hs.timer.doAfter(0.4, function()
-          if M.state ~= "hidden" then return end
-          local f = found:frame()
-          if f and f.h > 0 then M.collapsedActual = math.max(1, math.floor(f.h + 0.5)) end
-          found:setFrame({ x = g.x, y = g.top, w = g.w, h = M.collapsedActual or g.collapsedH })
-          found:application():hide()
-          trace("parked; collapsed height is %dpx", M.collapsedActual or -1)
-        end)
+    -- seconds and it should finish that at full size, not mid-shrink.  First
+    -- measure the row lattice of this screen (still hidden, invisible).
+    after(6.0, function()
+      if M.state ~= "hidden" then return end
+      local scr = M.screen or M.screenHint or screenFor()
+      local L = latticeFor(scr)
+      if not L then L = probeLattice(scr, found) end
+      local floor = (L and L.floor) or gm.collapsedH
+      found:setFrame({ x = gm.x, y = gm.top, w = gm.w, h = floor }, 0)
+      local f = found:frame()
+      if f and L and math.abs(f.h - L.floor) > 2 then
+        L = probeLattice(scr, found)      -- font or scale changed: re-measure
+        found:setFrame({ x = gm.x, y = gm.top, w = gm.w, h = L.floor }, 0)
       end
+      hideAppIfOurs(found:application(), found)
+      trace("parked; floor is %dpx", (L and L.floor) or -1)
     end)
     M.state = "hidden"
   elseif tries > 1200 and spawnTimer then
@@ -253,10 +400,20 @@ local function watchForNewWindow(tries)
 end
 
 function M.spawn()
+  if spawnTimer then return end                        -- one spawn at a time
   if findWindow() then return end
+  local last = hs.settings.get(SPAWN_KEY) or 0
+  if os.time() - last < 15 then return end             -- do not spam-respawn
   local cmd = (M.cfg.command and M.cfg.command ~= "") and M.cfg.command or "true"
-  -- AppleScript: open a Terminal window, run the command in its shell, and tag
-  -- the window with a stable custom title so the module finds it again.
+  -- Record which windows already exist: the newborn is adopted by id, which
+  -- works even if the custom title never lands on it.
+  spawnBefore = {}
+  for _, w in ipairs(appWindows()) do
+    local okid, id = pcall(function() return w:id() end)
+    if okid and id then spawnBefore[id] = true end
+  end
+  -- AppleScript: open a Terminal window, run the command in its shell, and
+  -- tag the window with a stable custom title so the module finds it again.
   local script = string.format(
     "osascript -e 'tell application \"%s\"' " ..
     "-e 'set t to do script \"%s\"' " ..
@@ -265,26 +422,16 @@ function M.spawn()
     "-e 'end tell'",
     M.cfg.app, asEscape(cmd), asEscape(M.cfg.title))
   trace("spawning drop terminal (%s)", M.cfg.app)
-  -- Record which windows already exist: the newborn is adopted by id, which
-  -- works even if the custom title never lands on it.
-  spawnBefore = {}
-  for _, w in ipairs(hs.window.allWindows()) do
-    local okid, id = pcall(function() return w:id() end)
-    if okid and id then spawnBefore[id] = true end
-  end
   -- Run it backgrounded on purpose: the first time this runs, macOS may put up
   -- its one-time "wants to control Terminal" consent prompt, and a foreground
-  -- osascript would block Hammerspoon's main thread -- freezing the slide and
-  -- even config reloads -- until the user answers it.
+  -- osascript would block Hammerspoon's main thread until the user answers.
   local out = hs.execute(script .. " >/dev/null 2>&1 &") or ""
   hs.settings.set(SPAWN_KEY, os.time())
-  if not spawnTimer then
-    local tries = 0
-    spawnTimer = hs.timer.doEvery(0.05, function()
-      tries = tries + 1
-      watchForNewWindow(tries)
-    end)
-  end
+  local tries = 0
+  spawnTimer = hs.timer.doEvery(0.05, function()
+    tries = tries + 1
+    watchForNewWindow(tries)
+  end)
   return out
 end
 
@@ -297,56 +444,73 @@ function M.kill()
   M.collapsedActual = nil
 end
 
--- -------------------------------------------------------------- the glide --
+-- -------------------------------------------------------------- the glide ---
+-- Height animation with the top edge pinned.  Every write is INSTANT
+-- (duration 0), snapped to the measured row lattice, skipped when unchanged,
+-- and time-based so a loaded machine stretches the slide instead of jumping.
 local smooth = function(t) return t * t * (3 - 2 * t) end
 
--- Slide the window open/closed by animating its HEIGHT, with the top edge pinned
--- to the top of the usable area.  That geometry is always legal, and legality is
--- the whole ballgame: macOS pins a visible window's top edge to the usable area
--- and simply does not display it above that, so a translation slide above the
--- screen animates in the accessibility frame while the screen shows nothing.
--- onTick(r) is called with the 0..1 progress; onDone() at the end.
-local function glide(w, g, h0, h1, dur, onTick, onDone)
+local function stopGlide()
+  if M.timer then pcall(function() M.timer:stop() end) M.timer = nil end
+end
+
+local function glide(w, gm, h0, h1, dur, done, tag)
+  h0, h1 = math.floor(h0 + 0.5), math.floor(h1 + 0.5)
+  local lo, hi = math.min(h0, h1), math.max(h0, h1)
   local t0 = hs.timer.secondsSinceEpoch()
-  local last, r = t0, 0
-  local ticks, firstDelay, seen, distinct = 0, nil, {}, 0
+  local r, last, written = 0, t0, nil
+  local st = { h0 = h0, h1 = h1, writes = 0, distinct = 0, seen = {},
+               firstDelay = nil, maxGap = 0, prevT = t0, costMax = 0, costSum = 0, backward = 0 }
   local tm
   tm = hs.timer.new(M.cfg.stepInterval, function()
     local now = hs.timer.secondsSinceEpoch()
-    local e = now - t0
-    -- Advance by the time that actually passed, but never by more than maxStep
-    -- in a single frame.  A loaded machine services this timer late (measured:
-    -- 4 visible frames instead of 22, the window jumping from parked to open);
-    -- capping the per-frame advance turns that into a slower slide, while an
-    -- idle machine still gets a frame every stepInterval.
+    local gap = now - st.prevT
+    if gap > st.maxGap then st.maxGap = gap end
+    st.prevT = now
     r = math.min(1, r + math.min(M.cfg.maxStep or 0.10, (now - last) / dur))
     last = now
-    if e > dur * 2.0 then r = 1 end  -- cannot deliver frames at all: finish
+    if now - t0 > dur * 2.0 then r = 1 end -- cannot deliver frames at all
     local h = math.floor(h0 + (h1 - h0) * smooth(r) + 0.5)
-    ticks = ticks + 1
-    if not firstDelay then firstDelay = now - t0 end
-    if not seen[h] then seen[h] = true distinct = distinct + 1 end
-    w:setFrame({ x = g.x, y = g.top, w = g.w, h = h })
-    if onTick then onTick(r, h) end
+    h = snapH(gm.lat, h, lo, hi)
+    if written == nil or h ~= written then
+      local c0 = hs.timer.secondsSinceEpoch()
+      w:setFrame({ x = gm.x, y = gm.top, w = gm.w, h = h }, 0)
+      local cost = hs.timer.secondsSinceEpoch() - c0
+      if cost > st.costMax then st.costMax = cost end
+      st.costSum = st.costSum + cost
+      if M.cfg.frameTrace then
+        local f = w:frame()
+        st[#st + 1] = string.format("%.3f w=%d r=%s x=%s y=%s",
+          now - t0, h, f and tostring(f.h) or "?", f and tostring(f.x) or "?", f and tostring(f.y) or "?")
+      end
+      if written and ((h1 > h0 and h < written) or (h1 < h0 and h > written)) then
+        st.backward = st.backward + 1
+      end
+      written = h
+      st.writes = st.writes + 1
+      if not st.seen[h] then st.seen[h] = true st.distinct = st.distinct + 1 end
+      if not st.firstDelay then st.firstDelay = now - t0 end
+    end
     if r >= 1 then
       tm:stop()
-      -- How the animation actually ran, for support: frame count, distinct
-      -- positions, when the first frame landed, and the gesture -> start delay.
+      M.timer = nil
+      if written ~= h1 then -- land exactly, whatever the tick timing
+        w:setFrame({ x = gm.x, y = gm.top, w = gm.w, h = h1 }, 0)
+        st.writes = st.writes + 1
+      end
+      st.dur = now - t0
       local lat = M.gestureAt and (t0 - M.gestureAt) * 1000 or nil
-      M.gstats = string.format("h %d -> %d: %d frames in %.2fs, %d distinct h, first frame +%.0fms%s",
-        h0, h1, ticks, now - t0, distinct, (firstDelay or 0) * 1000,
-        lat and string.format(", gesture->start %.0fms", lat) or "")
+      M.gstats = string.format("%s %d->%d in %.2fs: %d writes, %d distinct, first +%.0fms, maxgap %.0fms, cost avg/max %.1f/%.1fms, back %d%s",
+        tag or "glide", h0, h1, st.dur, st.writes, st.distinct, (st.firstDelay or 0) * 1000,
+        st.maxGap * 1000, (st.costSum / math.max(1, st.writes)) * 1000, st.costMax * 1000,
+        st.backward, lat and string.format(", gesture->start %.0fms", lat) or "")
       hs.settings.set("handy_terminal_last_glide", M.gstats)
-      if onDone then onDone() end
+      M.lastFrameLog = st
+      if done then done(st) end
     end
   end)
   tm:start()
   M.timer = tm
-  return tm
-end
-
-local function stopGlide()
-  if M.timer then pcall(function() M.timer:stop() end) M.timer = nil end
 end
 
 -- ------------------------------------------------------------------ states --
@@ -362,36 +526,41 @@ function M.show()
     return
   end
   stopGlide()
-  -- screenFor() runs an accessibility query; the 5s watchdog and the hold key
-  -- both keep a fresh answer in M.screenHint so the slide can start without
-  -- that stall.  If the answer is missing or older than 1.5s (the focus moved
-  -- right before the gesture), resolve it now rather than opening on the
-  -- screen the user just left.
-  local scr = M.screenHint
-  local now = hs.timer.secondsSinceEpoch()
-  if not scr or not M.hintAt or (now - M.hintAt) > 1.5 then
-    scr = screenFor()
-    M.screenHint, M.hintAt = scr, now
-  end
-  local g = geom(scr)
-  M.screen = scr
-  M.state = "showing"
   -- remember where focus was, so we can hand it back on retract
   local focused = hs.window.focusedWindow()
   if focused and not isOurs(focused) then M.prevWindow = focused end
-  trace("show: h %d -> %d", g.collapsedH, g.openH)
-  -- The window already sits in its legal collapsed state (a sliver at the top),
-  -- so there is nothing to park: make sure it is visible and in front, then
-  -- animate the height open.
-  w:setFrame({ x = g.x, y = g.top, w = g.w, h = g.collapsedH })
+  M.state = "showing"
+  local scr = freshScreen()
+  M.screen = scr
+  local gm = geom(scr)
+  -- 1) Park geometry + snap to the target screen in ONE instant write while
+  --    the app is hidden: cross-screen moves are never part of the visible
+  --    motion (that was the "diagonal slide between monitors").
+  w:setFrame({ x = gm.x, y = gm.top, w = gm.w, h = gm.collapsedH }, 0)
+  local f = w:frame()
+  local floorHere = (f and f.h) or gm.collapsedH
+  -- 2) Make sure the row lattice for this screen is measured (still hidden).
+  local L = gm.lat
+  if not L or math.abs((L.floor or floorHere) - floorHere) > 2 then
+    L = probeLattice(scr, w)
+    floorHere = L.floor
+  end
+  gm.lat, gm.collapsedH = L, floorHere
+  w:setFrame({ x = gm.x, y = gm.top, w = gm.w, h = floorHere }, 0)
+  -- 3) Now reveal and glide, height only.
   w:application():unhide()
   w:raise()
   w:focus()
-  glide(w, g, g.collapsedH, g.openH, M.cfg.slide, nil, function()
+  local openExact = gm.openH
+  if L and L.step > 0 then
+    -- land on the largest lattice value at or below the open height
+    openExact = L.floor + math.floor((gm.openH - L.floor) / L.step) * L.step
+  end
+  trace("show on %s: %d -> %d", tostring(scr:name()), floorHere, openExact)
+  glide(w, gm, floorHere, openExact, M.cfg.slide, function()
     M.state = "shown"
-    if w and w:isVisible() then w:focus() end
-    trace("shown")
-  end)
+    pcall(function() if w:isVisible() then w:focus() end end)
+  end, "show")
 end
 
 function M.hide()
@@ -401,28 +570,22 @@ function M.hide()
   stopGlide()
   -- always use the screen we were shown on: once the window is parked the app
   -- is hidden and w:screen() can report a different display
-  local g = geom(M.screen or M.screenHint or screenFor())
+  local scr = M.screen or M.screenHint or screenFor()
+  local gm = geom(scr)
+  local L = gm.lat
+  if not L then L = probeLattice(scr, w) gm.lat = L end
+  local floor = L.floor
   M.state = "hiding"
-  local h0 = (w:frame().h or g.openH)
-  if h0 < g.collapsedH then h0 = g.collapsedH end
-  trace("hide: h %d -> %d", h0, g.collapsedH)
-  glide(w, g, h0, g.collapsedH, M.cfg.slide, nil, function()
+  local hcur = w:frame()
+  local h0 = math.max((hcur and hcur.h) or gm.openH, floor)
+  trace("hide on %s: %d -> %d", tostring(scr:name()), h0, floor)
+  glide(w, gm, h0, floor, M.cfg.slide, function()
     M.state = "hidden"
-    w:setFrame({ x = g.x, y = g.top, w = g.w, h = g.collapsedH })
-    -- read the clamped height back a beat later (see watchForNewWindow);
-    -- bail if a new show started meanwhile -- a mid-slide frame would
-    -- masquerade as the clamped height
-    hs.timer.doAfter(0.4, function()
-      if M.state ~= "hidden" then return end
-      local f = w:frame()
-      if f and f.h > 0 then M.collapsedActual = math.max(1, math.floor(f.h + 0.5)) end
+    w:setFrame({ x = gm.x, y = gm.top, w = gm.w, h = floor }, 0)
+    -- hide the app on the next tick so the final floor frame composites first
+    after(0.05, function()
+      hideAppIfOurs(w:application(), w)
     end)
-    -- Only now hide the app: while the window was moving it had to stay visible
-    -- (the compositor is the thing doing the animating), and by the time we get
-    -- here it is a small sliver, so the vanish is invisible.  Hiding it also
-    -- means "away" really is gone, and since the window is never above the
-    -- usable top there is no on-screen constraint to fight on the way back.
-    w:application():hide()
     local pw = M.prevWindow
     M.prevWindow = nil
     if pw then
@@ -430,8 +593,18 @@ function M.hide()
         if pw:isVisible() then pw:focus() else pw:application():activate() end
       end)
     end
-    trace("hidden (collapsed %dpx)", M.collapsedActual or -1)
-  end)
+    -- sanity: the floor on this screen can change if the font was zoomed;
+    -- re-measure silently while hidden (invisible) when it no longer matches
+    after(0.6, function()
+      if M.state ~= "hidden" then return end
+      local f = w:frame()
+      local L2 = M.lattice[tostring(scr:id())]
+      if f and L2 and math.abs(f.h - L2.floor) > 2 then
+        L2 = probeLattice(scr, w)
+        w:setFrame({ x = gm.x, y = gm.top, w = gm.w, h = L2.floor }, 0)
+      end
+    end)
+  end, "hide")
 end
 
 function M.toggle()
@@ -439,36 +612,29 @@ function M.toggle()
 end
 
 -- ------------------------------------------------------- keep the OS honest --
--- macOS re-applies the on-screen constraint to a *settled* window it thinks is
--- off screen; keep the parked window hidden and parked.
 local function watchdog()
   -- Resolve the target screen here (every 5s) rather than in show(): it is an
-  -- accessibility query, and running it while the user waits for the slide adds
-  -- a visible delay before the first frame.
+  -- accessibility query, and running it while the user waits for the slide
+  -- adds a visible delay before the first frame.
   M.screenHint = screenFor()
   M.hintAt = hs.timer.secondsSinceEpoch()
   if M.state ~= "hidden" then return end
   local w = findWindow()
   if not w then
     -- the window is gone (closed, or the app quit): bring it back, but never
-    -- spam-respawn if the launch is failing
-    local last = hs.settings.get(SPAWN_KEY) or 0
-    if os.time() - last > 30 then M.spawn() end
+    -- spam-respawn if the launch is failing (M.spawn has its own 15s guard)
+    M.spawn()
     return
   end
-  local app = w:application()
-  if app and not app:isHidden() then app:hide() end
-  local g = geom(M.screen or M.screenHint or screenFor())
+  hideAppIfOurs(w:application(), w)
+  local scr = M.screen or M.screenHint
+  local gm = geom(scr)
+  local L = gm.lat
+  if not L then L = probeLattice(scr, w) gm.lat = L end
+  local want = { x = gm.x, y = gm.top, w = gm.w, h = L.floor }
   local f = w:frame()
-  if math.abs(f.y - g.top) > 2 or math.abs(f.h - g.collapsedH) > 2 or math.abs(f.x - g.x) > 2 then
-    w:setFrame({ x = g.x, y = g.top, w = g.w, h = g.collapsedH })
-    -- the app clamps to its own minimum size: remember what it actually took
-    -- (bail if a show started meanwhile -- mid-slide frames are not a clamp)
-    hs.timer.doAfter(0.4, function()
-      if M.state ~= "hidden" then return end
-      local f2 = w:frame()
-      if f2 and f2.h > 0 then M.collapsedActual = math.max(1, math.floor(f2.h + 0.5)) end
-    end)
+  if not f or math.abs(f.y - want.y) > 2 or math.abs(f.h - want.h) > 2 or math.abs(f.x - want.x) > 2 then
+    w:setFrame(want, 0)
   end
 end
 
@@ -507,15 +673,14 @@ local tap = hs.eventtap.new({ D.keyDown, D.keyUp, D.scrollWheel, D.tapDisabledBy
       end
       held, used = true, false
       heldFlags = { shift = flags.shift or nil }
-      -- The user is about to gesture: refresh the target screen now.  This is
-      -- an accessibility query, but at this point there are still hundreds of
-      -- ms before the first scroll lands (and it runs outside the tap
-      -- callback), so the drop comes down on the screen the user is actually
-      -- on instead of whichever screen was focused up to 5s ago.
-      hs.timer.doAfter(0, function()
-        M.screenHint = screenFor()
-        M.hintAt = hs.timer.secondsSinceEpoch()
-      end)
+      -- The user is about to gesture: refresh the target screen now, outside
+      -- the tap callback.  Only needed when following the focused window.
+      if M.cfg.screen == "focused" then
+        after(0, function()
+          M.screenHint = screenFor()
+          M.hintAt = hs.timer.secondsSinceEpoch()
+        end)
+      end
       return true
     else
       if not held then return true end
@@ -529,9 +694,6 @@ local tap = hs.eventtap.new({ D.keyDown, D.keyUp, D.scrollWheel, D.tapDisabledBy
     used = true
     local now = hs.timer.secondsSinceEpoch()
     if now - lastAction < M.cfg.cooldown then return true end
-    -- a gesture is user activity: discourage the system from throttling our
-    -- timers right when the slide needs every frame it can get
-    pcall(hs.caffeinate.declareUserActivity)
     local idx = hs.eventtap.event.properties
     local pd = e:getProperty(idx.scrollWheelEventPointDeltaAxis1) or 0
     local ld = e:getProperty(idx.scrollWheelEventDeltaAxis1) or 0
@@ -542,11 +704,11 @@ local tap = hs.eventtap.new({ D.keyDown, D.keyUp, D.scrollWheel, D.tapDisabledBy
     lastAction = now
     M.lastScroll = { pd = pd, ld = ld, down = down }
     M.gestureAt = now
-    -- Run the work outside the tap callback.  The callback must return fast, and
-    -- the glide's frames are serviced by the main run loop - which cannot run
-    -- while we are still inside a tap callback, with a stream of scroll events
-    -- queued up behind us.
-    hs.timer.doAfter(0, down and M.show or M.hide)
+    -- Run the work outside the tap callback.  The callback must return fast,
+    -- and the glide's frames are serviced by the main run loop - which cannot
+    -- run while we are still inside a tap callback with a stream of scroll
+    -- events queued up behind us.
+    after(0, down and M.show or M.hide)
     return true -- swallow the scroll so the app underneath does not move
   end
   return false
@@ -554,7 +716,7 @@ end)
 tap:start()
 
 -- re-arm the tap if the system disables it
-hs.timer.doEvery(5, function()
+every(5, function()
   if not tap:isEnabled() then tap:start() end
 end)
 M.tap = tap
@@ -565,14 +727,15 @@ if M.cfg.autoHideOnBlur then
   wf:subscribe(hs.window.filter.windowUnfocused, function(win)
     if win and isOurs(win) and M.state == "shown" then M.hide() end
   end)
+  M.wf = wf -- retained: an unreferenced filter stops delivering events
 end
 
 M.hotkey = hs.hotkey.bind({ "cmd", "alt" }, "`", function() M.toggle() end)
 hs.autoLaunch(true)
-hs.timer.doEvery(5, watchdog)
+every(5, watchdog)
 
 -- first run: make sure the terminal exists and is parked (invisible)
-hs.timer.doAfter(1.0, function()
+after(1.0, function()
   if not findWindow() then M.spawn() end
 end)
 
@@ -580,10 +743,15 @@ end)
 function M.debug()
   local w = findWindow()
   local f = w and w:frame() or nil
-  return string.format("state=%s visible=%s app=%s collapsed=%s frame=%s wpressed=%s used=%s tap=%s",
+  local scr = M.screen or M.screenHint
+  local L = scr and M.lattice[tostring(scr:id())]
+  return string.format(
+    "state=%s visible=%s app=%s screen=%s lattice=%s collapsed=%s frame=%s wpressed=%s used=%s tap=%s",
     M.state,
     tostring(w and w:isVisible()),
     M.cfg.app,
+    scr and (tostring(scr:id()) .. "/" .. tostring(scr:name())) or "-",
+    L and string.format("floor=%d step=%d", L.floor, L.step) or "-",
     tostring(M.collapsedActual),
     f and string.format("%.0f,%.0f %.0fx%.0f", f.x, f.y, f.w, f.h) or "-",
     tostring(held), tostring(used), tostring(tap:isEnabled()))
@@ -591,35 +759,90 @@ end
 
 -- hold ` + scroll down, then hold ` + scroll up, using synthetic events.
 -- NOTE: the key events must NOT be tagged with MQ -- the tap skips tagged
--- events (that is how it ignores its own re-posted backtick), so a tagged press
--- would never register as a hold.
+-- events (that is how it ignores its own re-posted backtick), so a tagged
+-- press would never register as a hold.
 function M.selftest()
   local res = {}
-  local function step(d, fn) hs.timer.doAfter(d, fn) end
   local function tapKey(isDown)
     local e = hs.eventtap.event.newKeyEvent({}, M.cfg.keycode, isDown)
     e:post()
   end
   local function gesture(delta, at)
-    step(at, function()
+    after(at, function()
       tapKey(true)
-      step(0.05, function()
+      after(0.05, function()
         hs.eventtap.event.newScrollEvent({ 0, delta }, {}):post()
       end)
-      step(0.15, function() tapKey(false) end)
+      after(0.15, function() tapKey(false) end)
     end)
   end
   res[#res + 1] = "start: " .. M.debug()
   M.hide()
   gesture(-10, 0.9)
-  step(2.0, function() res[#res + 1] = "after gesture-down: " .. M.debug() end)
+  after(2.0, function() res[#res + 1] = "after gesture-down: " .. M.debug() end)
   gesture(10, 2.2)
-  step(3.3, function()
+  after(3.3, function()
     res[#res + 1] = "after gesture-up: " .. M.debug()
     M.selftestResult = res
     hs.printf("%s", "[handy_terminal] selftest: " .. table.concat(res, " | "))
   end)
   return res
+end
+
+-- ------------------------------------------------------------- measurement --
+-- M.measure(n) runs n open/close cycles with per-frame logging enabled and
+-- leaves a readable summary in M.measureResult.  Trigger it, then fetch:
+--     hs -c 'print(require("handy_terminal").measureResult)'
+function M.measure(cycles, waitShow, waitHide)
+  cycles = cycles or 3
+  waitShow = waitShow or 1.2
+  waitHide = waitHide or 1.4
+  local old = M.cfg.frameTrace
+  M.cfg.frameTrace = true
+  local runs = {}
+  local i = 0
+  local function next1()
+    i = i + 1
+    if i > cycles then
+      M.cfg.frameTrace = old
+      M.measureResult = table.concat(runs, "\n")
+      hs.settings.set("handy_terminal_measure", M.measureResult)
+      return
+    end
+    M.gestureAt = hs.timer.secondsSinceEpoch()
+    M.show()
+    after(M.cfg.slide + waitShow, function()
+      runs[#runs + 1] = "SHOW  " .. (M.gstats or "?")
+      M.gestureAt = hs.timer.secondsSinceEpoch()
+      M.hide()
+      after(M.cfg.slide + waitHide, function()
+        runs[#runs + 1] = "HIDE  " .. (M.gstats or "?")
+        next1()
+      end)
+    end)
+  end
+  next1()
+  return "measuring " .. cycles .. " cycles"
+end
+
+-- M.loadTest("cpu", true) starts 4 spinning CPUs to simulate a loaded machine;
+-- M.loadTest(nil, false) stops them.  No shell backgrounding tricks needed.
+function M.loadTest(kind, on)
+  M._load = M._load or {}
+  if not on then
+    for _, t in ipairs(M._load) do pcall(function() t:terminate() end) end
+    M._load = {}
+    return "load off"
+  end
+  if kind == "cpu" or kind == nil then
+    for _ = 1, 4 do
+      local t = hs.task.new("/bin/sh", function() end, { "-c", "yes > /dev/null" })
+      t:start()
+      M._load[#M._load + 1] = t
+    end
+    return "cpu load on (4x yes)"
+  end
+  return "unknown load " .. tostring(kind)
 end
 
 return M

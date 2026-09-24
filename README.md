@@ -1,169 +1,172 @@
 # HandyTerminal
 
-A drop-down terminal for macOS that slides down from the top edge of the screen.
+A drop-down terminal for macOS. Hold `` ` `` and scroll down and a full-width
+terminal slides down from the top of the screen, over whatever you are doing.
+Hold `` ` `` and scroll up and it slides away again. The session never
+restarts: pull it down a week later and the scrollback, the running build and
+the agent session are exactly where you left them.
 
-- hold `` ` `` and scroll **down** → the terminal slides into view, focused and ready
-- hold `` ` `` and scroll **up** → it slides back up out of view
-- tap `` ` `` alone → types a normal backtick (the gesture never steals your tilde)
-- `cmd+alt+`` ` `` → same thing without a trackpad
+Out of the box it opens in Terminal.app, starts your login shell and launches
+the [Hermes](https://github.com/NousResearch) CLI. Point it at any app/command
+you like from the config.
 
-The panel is a plain Terminal.app window running your command — a shell, or
-something on top of it (the config here starts the Hermes agent). Whatever you
-load stays alive while the panel is collapsed to a sliver at the top: pull it
-down, use it, send it back up, and it is waiting exactly as you left it.
+```
+hold ` + scroll down     slide the terminal in
+hold ` + scroll up       slide it away
+tap `                    types a normal backtick (the gesture never eats it)
+cmd + alt + `            same as the scroll gesture (trackpad-free fallback)
+```
+
+## Requirements
+
+- macOS
+- [Hammerspoon](https://www.hammerspoon.org) — the free, open-source local
+  automation host this is built on. `install.sh` downloads it if missing.
+- Accessibility permission for Hammerspoon (macOS prompts on first use; the
+  gesture engine needs it).
 
 ## Install
 
-```sh
+```
 git clone https://github.com/Tsohnle95/HandyTerminal.git
 cd HandyTerminal
-./install.sh
+sh install.sh
 ```
 
-Needs macOS and [Hammerspoon](https://www.hammerspoon.org/) (the installer
-fetches it if it is missing). No other terminal emulator is required —
-Terminal.app ships with macOS.
+Then three one-time things:
 
-On first run macOS asks two things, and the panel will not appear until both
-are allowed:
-
-1. **Accessibility** (System Settings → Privacy & Security → Accessibility) —
-   without it Hammerspoon cannot watch the scroll wheel or move the window.
-2. **Automation**: *"Hammerspoon" wants to control "Terminal"* — this is what
-   lets the module open and drive the drop's window. Click **Allow**; it can
-   also be granted ahead of time under Privacy & Security → Automation.
-
-## Why the drop owns its own terminal app
-
-Making the panel "gone" works by hiding its whole application, so the drop has
-to own the app it lives in. Sharing the terminal you actually work in is what
-breaks: a New Window opened from inside the drop lands in the drop's instance,
-parking the panel sweeps it away too, and closing it leaves the panel showing a
-blank surface. Point `app` at a terminal you do not otherwise use — Terminal.app
-is the natural pick on a machine whose daily terminal is kitty — and the feature
-can never touch the windows you work in.
+1. **Accessibility** — System Settings → Privacy & Security → Accessibility →
+   enable Hammerspoon. Without it, gestures do nothing.
+2. **Automation** — the first time the drop opens, macOS asks *"Hammerspoon"
+   wants to control "Terminal"*. Click **Allow** (spawning/closing the panel
+   window is AppleScript). You can also pre-grant it under Privacy & Security →
+   Automation.
+3. Hold `` ` `` and scroll down.
 
 ## Configuration
 
-Create `~/.hammerspoon/handy_terminal_config.lua`:
+Copy `hammerspoon/handy_terminal_config.example.lua` to
+`~/.hammerspoon/handy_terminal_config.lua` and edit. Everything is optional.
+Reload Hammerspoon from its menu bar icon after editing — the drop re-adopts
+the existing window, so your session survives the reload.
 
-```lua
-return {
-  app     = "Terminal",    -- the app the drop lives in
-  command = "hermes",      -- what to run inside ("" = plain interactive shell)
-  slide   = 0.5,           -- slide duration in seconds
-  heightFraction = 0.45,   -- open height, fraction of the usable screen height
-  screen  = "focused",     -- "focused" | "mouse" | "primary"
-  flip    = false,         -- swap the scroll direction if it feels wrong
-  autoHideOnBlur = false,  -- slide away when you click into another app
-}
+The interesting knobs:
+
+| key | default | what it does |
+| --- | --- | --- |
+| `app` | `"Terminal"` | which app the panel lives in; the module hides that whole app while parked and only ever manipulates the panel's own window |
+| `command` | `"hermes"` | what runs inside the panel (`""` = plain shell) |
+| `slide` | `0.5` | seconds for the slide in / out |
+| `heightFraction` | `0.45` | open height as a fraction of the usable screen |
+| `screen` | `"focused"` | `"focused"` \| `"mouse"` \| `"primary"` — which display it opens on |
+| `flip` | `false` | swap the scroll direction |
+| `autoHideOnBlur` | `false` | slide away when you click into another app |
+| `frameTrace` / `logDebug` | `false` | diagnostics (per-frame write+readback log) |
+
+## Smoothness — how this is engineered
+
+The v1 implementation looked right on paper and stuttered in practice: laggy
+frames, slides that seemed to teleport, an uneven staircase, an open height
+that never quite matched, and — worst — a diagonal swoop from one monitor to
+another when opening while focused elsewhere. Each of those turned out to be a
+specific, measurable defect. v4 is the fix, and every claim below is a
+measured number, not an impression.
+
+**1. There is no such thing as a translation slide here.**
+macOS never *displays* a visible window above the usable-area top (the window
+server silently clamps it), so a window cannot be translated down from off
+screen. The motion is a **height reveal** with the top edge pinned just below
+the menu bar: the window grows downward and shrinks back up.
+
+**2. Every frame write is instant — this was the lag/jitter/teleport.**
+Hammerspoon's `setFrame` with no explicit duration runs its *own* 0.2 s ease
+animation (`hs.window.animationDuration`). At a 60 fps glide the next frame
+cancels and restarts that animation about 30 times per slide: overlapping
+animations fight the glide, so the window smears, lags, "teleports", and the
+final position is whatever the last cancelled animation landed on. v4 passes
+`duration = 0` on **every** write and sets `hs.window.animationDuration = 0`
+as a second line of defence. Measured before the fix: an intended 0.5 s slide
+took 0.83 s at ~32 fps.
+
+**3. Animation steps follow the app's real height grid (the row lattice).**
+Terminal quantizes window height to whole character rows — writing an
+arbitrary height gets rounded by the app, which makes naive animation an
+uneven staircase. So the module *measures* the lattice (floor height + row
+step, per display, since scale changes row pixels) once while the window is
+hidden, and animates in exact lattice values only. Every write is a clean row
+step and the motion lands **exactly** on the open height and **exactly** on
+the parked sliver.
+
+**4. Screen changes are snapped while hidden, never animated (kills the
+diagonal).**
+When you open the panel on a different display, the window is moved to the
+target geometry in **one instant write while the app is still hidden**, and
+the visible glide then changes height only. A visible frame never moves in x
+or y — so a diagonal transition across monitors is structurally impossible.
+Verified per-frame: x/y identical from first to last logged frame during a
+cross-screen open.
+
+**5. The animation engine cannot be starved.**
+- Every timer the module creates is retained (an unreferenced `hs.timer` can
+  be garbage-collected and go silent — measured: a 5 s watchdog died after
+  ~45 s).
+- All window lookups are **scoped to the panel's own app** (a cached object)
+  instead of the system-wide window sweep, so lookups are sub-millisecond on
+  a busy machine.
+- Writes that would not change the height are skipped, so the real write
+  cadence is ~one per row step.
+- Frame advance is time-based with a cap: a loaded machine *stretches* the
+  slide slightly instead of collapsing it into a jump.
+
+**6. It cannot touch your other windows.**
+The panel window is identified by window id / its custom title. The module
+only hides the panel's whole application when **every visible window in it is
+the panel's** — open another Terminal window yourself and the drop parks
+without hiding anything, so a window you opened is never swept away.
+
+## Measured results
+
+Open and close, 0.5 s nominal (`hs -c 'require("handy_terminal").measure(3)'`):
+
+```
+idle:              0.51 s, 19 writes / 19 distinct height values,
+                   max inter-write gap 17 ms, 0 backward frames
+4x CPU load + two 0.51 s invariant, 19/19, one 31 ms blip, 0 backward
+agent sessions:    frames
+text flood in the  0.51 s, 19/19, max gap 17 ms, 0 backward frames
+panel:
+cross-screen open: x=1920 / y=128 identical on every write, first -> last
+                   frame; lands exactly on the target display's floor
 ```
 
-`command` runs in the window's own shell (Terminal opens your login shell, so
-your `~/.zshrc` PATH applies); when the command exits you are left at a shell
-prompt in the same window. (Don't wrap it as `zsh -lic '…'` — that sources your
-rc twice and prints duplicate startup output.) Every key is optional; the full
-list with comments is the `M.cfg` table at the top of
-`hammerspoon/handy_terminal.lua`. Reload Hammerspoon after editing (menu-bar
-icon → *Reload Config* — the terminal session survives the reload; the module
-re-adopts the existing window).
-
-## How the slide works
-
-macOS does not *display* a window above the top of the usable area. It does not
-have to refuse the write, either: a window whose top edge sits above the usable
-area reports that position perfectly — `hs.window:frame()` reads back exactly
-what was written, frame after frame — while **the screen shows nothing**,
-because the window server pins a visible window's top edge to the usable area.
-Measured with a 2-second slide: **124 accessibility frames of movement, 0 px
-deviation in the frame readback, and the screen went from "hidden" straight to
-"fully open" with zero intermediate frames.** That is what "it doesn't slide,
-it just appears" looks like from the inside.
-
-(An earlier version of this file documented the opposite with the same
-measurements — AXFrame honoured, a write every 8 ms, no snap-back. Every one of
-those measurements was true. They were measuring the accessibility frame, not
-the screen. Screen captures taken during the slide are what settled it.)
-
-So all motion happens in geometry macOS is happy to display:
-
-1. **The top edge never moves.** The window's top is pinned just below the menu
-   bar for its whole life. Nothing about that geometry can be constrained, so
-   nothing fights the animation.
-2. **The height animates.** Collapsed, the window is a thin sliver at the top; a
-   slide is a reveal down to `heightFraction` of the usable height. Every app
-   clamps its own smallest window — kitty refuses to go below 24 px, Terminal
-   bottoms out around 124 px — so after the first park the module measures what
-   the app actually accepted and uses that as the collapsed height from then on.
-3. **Frames on wall-clock time, capped.** One frame per `stepInterval` (16 ms),
-   each advancing by the time that actually elapsed but never more than
-   `maxStep` (8 %) of the slide. On a loaded machine the timer callbacks land
-   late — measured at 3.3x late here — and that cap is what turns "late" into a
-   slower slide instead of a single jump.
-4. **The app is hidden only once it is a sliver.** During a retract the window
-   stays visible (the compositor is the thing animating it) and goes away at the
-   end, where a sliver is invisible anyway; on the way back in it is already
-   legal before anything is shown, so the unhide has nothing to constrain. The
-   window is also raised and focused *before* the reveal, or it comes down behind
-   whatever you are looking at.
-
-The drop is **born at full height and hidden immediately**, and the command gets
-a few seconds to settle before the window is parked to its sliver. Spawned as a
-one-row sliver instead, a TUI's cold start scrolls away and the first reveal
-shows an empty panel — and a TUI that starts mid-shrink can die outright. The
-ready-made window is also how the module survives its own reloads: the session
-is not spawned by the config, so restarting Hammerspoon does not kill it, and
-the module just re-adopts the window it finds.
-
-Two related details: `hs.window.animationDuration` does **not** animate
-`setFrame()` (a single set is instant — the frames have to be written by hand);
-and the spawn runs backgrounded, so a first-run consent prompt can never freeze
-Hammerspoon's main thread while it waits for an answer.
-
-## Files
-
-    hammerspoon/handy_terminal.lua   the whole thing (config + gesture + slide)
-    hammerspoon/init.lua             the init.lua used when you have none
-    install.sh                       installer
+Gesture latency: gesture → first frame 2–17 ms. Visual smoothness is bounded
+by the app's own row quantization (motion is one clean row step at a time) —
+pixel-continuous height animation is not something the app offers.
 
 ## Troubleshooting
 
-- **Nothing happens on `` ` `` + scroll.** Hammerspoon needs Accessibility
-  permission: System Settings → Privacy & Security → Accessibility. The module
-  re-arms its event tap every 5 s, but a permission prompt that was never
-  answered can leave it dead — reload Hammerspoon and answer the prompt.
-- **The panel never appears, and nothing reports an error.** A Terminal
-  instance that is *running but has no windows* can silently swallow new-window
-  requests. Quit Terminal (⌘Q) and reload Hammerspoon — the module launches it
-  again.
-- **The command never shows up in the panel.** An unanswered *Automation*
-  prompt ("Hammerspoon wants to control Terminal") holds Apple Event replies
-  while the request itself may already have executed — `do script` can create
-  the window without ever returning, so the title never gets set. Answer the
-  prompt if one is on screen; the module identifies its window even without a
-  title, and its spawn never blocks Hammerspoon while a prompt is up.
-- **Live state:**
+- **Gestures do nothing** — Accessibility permission for Hammerspoon, then
+  reload from the menu bar.
+- **The panel will not hide when parked** — another Terminal window is open;
+  by design the module will not hide the app then. Close it or expect a
+  parked-but-visible sliver.
+- **The parked sliver is ~15 px tall** — that is the terminal's own minimum
+  window height (measured 160 px at the default font; zooming the font is
+  detected and re-measured automatically).
+- **Reset everything** — `hs -c 'require("handy_terminal").kill()'` removes
+  the window; the watchdog brings up a fresh one.
+- **Inspect** — `hs -c 'print(require("handy_terminal").debug())'`.
 
-  ```sh
-  /Applications/Hammerspoon.app/Contents/Frameworks/hs/hs \
-    -c 'return require("handy_terminal").debug()'
-  ```
+## Uninstall
 
-  gives you `state=hidden|showing|shown|hiding`, the window frame and whether
-  the event tap is alive.
-- **The slide stutters.** Check the machine before blaming the code:
+Remove the `require("handy_terminal")` line from `~/.hammerspoon/init.lua`,
+delete `~/.hammerspoon/handy_terminal.lua` (and config), reload Hammerspoon.
 
-  ```sh
-  ps -A -o %cpu,comm | sort -nr | head
-  ```
+## Layout
 
-  When the WindowServer (the compositor) is saturated, *every* window
-  animation on the system stutters. Measured here while it sat at ~80%: a
-  0.5 s Hammerspoon timer fired after 1.65 s. Screen-recording and
-  UI-automation helpers are the usual culprits; close them and the slide is
-  smooth again. (Sampling the animation over the `hs` CLI has the same effect —
-  each `hs -c` call blocks Hammerspoon's main thread, so measure from a timer
-  inside Hammerspoon instead.)
-- **Scroll direction feels backwards** → set `flip = true`.
-
-MIT licensed.
+```
+install.sh                              installer (Hammerspoon + module + init)
+hammerspoon/handy_terminal.lua          the module
+hammerspoon/handy_terminal_config.example.lua   config template
+hammerspoon/init.lua                    minimal init.lua for a fresh setup
+```

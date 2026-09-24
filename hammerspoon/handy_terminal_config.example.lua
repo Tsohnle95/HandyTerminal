@@ -6,7 +6,9 @@
 return {
   -- The app the drop lives in.  Point this at a terminal you do not otherwise
   -- use: the module hides this whole application while the drop is parked and
-  -- only ever manipulates the drop's window.  Terminal.app ships with macOS.
+  -- only ever manipulates the drop's window -- and it will not hide the app
+  -- at all while another visible window of yours is open in it.
+  -- Terminal.app ships with macOS.
   app = "Terminal",
   title = "HandyTerminal", -- the drop window's title (used to find it again)
 
@@ -23,18 +25,28 @@ return {
   -- command = "",
 
   slide = 0.5,             -- seconds for the slide in / out
+  stepInterval = 0.016,    -- glide tick (16 ms = 60 fps, as far as the app's
+                           -- row grid allows)
+  maxStep = 0.08,          -- per-frame cap as a fraction of the slide: a
+                           -- loaded machine stretches the slide instead of
+                           -- collapsing it into a jump
   heightFraction = 0.45,   -- open height as a fraction of the usable screen
   minHeight = 280,         -- px floor for the open height
   maxHeight = 560,         -- px ceiling (0 = no ceiling)
-  collapsedHeight = 24,    -- px height when away: a starting guess.  The real
-                           -- floor is measured after the first park -- every
-                           -- app clamps its own smallest window (kitty stops at
-                           -- 24 px, Terminal at about 124 px) -- and used from
-                           -- then on.  The window is only ever a thin sliver at
-                           -- the top; it is never parked above the screen,
-                           -- which macOS would not display.
+  collapsedHeight = 24,    -- px height when away: a first-run guess only.
+                           -- The real minimum is the app's own: a terminal
+                           -- snaps to whole character rows, so the parked
+                           -- sliver is its true floor (measured once per
+                           -- display while hidden, then exact from there on;
+                           -- ~160 px at the default Terminal font, and it is
+                           -- re-measured automatically if you zoom the font).
   screen = "focused",      -- "focused" | "mouse" | "primary"
   flip = false,            -- swap scroll direction
   autoHideOnBlur = false,  -- slide away when you click into another app
   -- autoHideOnBlur = true,
+
+  -- diagnostics (leave off for daily use)
+  frameTrace = false,      -- per-frame write+readback log during glides
+  logDebug = false,        -- also write trace lines to the system log
+  -- frameTrace = true,
 }
