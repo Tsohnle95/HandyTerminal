@@ -54,6 +54,91 @@
 --   for over a second) is swallowed.  Without the latch, a late momentum tick
 --   re-triggers the opposite action and the slide reverses mid-flight.
 --
+-- * THE REPL IS FROZEN DURING THE VISIBLE GLIDE (v4.3).  A stepped height
+--   glide is a burst of ~20 resizes; the terminal sends the app one SIGWINCH
+--   per row change, and a full-screen REPL re-lays-out and repaints on every
+--   one -- twenty repaints in half a second is exactly "the input flashes,
+--   glitchy".  So the drop's foreground process is SIGSTOPped just before
+--   the glide and SIGCONTed after it: during the motion the content is a
+--   static picture.  On the open path the buffer is first re-rendered at the
+--   OPEN size (hidden, unfrozen) so the reveal floats the real layout in and
+--   the resume repaint is a no-op; on the close path the app resumes only
+--   after it is hidden again, so its re-layout is never seen.  A freeze older
+--   than FREEZE_MAX_AGE is always released: at the top of every show/hide,
+--   by the watchdog, and at module load (the freeze is persisted).
+--
+-- * THE FREEZE MUST NOT STOP THE LOGIN SHELL'S OWN CHILD (v4.4).  Stopping
+--   that process is a trap: the shell sees its own child stop, treats it as
+--   a suspended job, takes the tty back and re-prompts -- and the SIGCONTed
+--   process now sits in a BACKGROUND process group, so it is stopped again
+--   (SIGTTOU) on its first write and never resumes.  The drop is left on a
+--   shell prompt with the agent stuck in `T`, indistinguishable from a
+--   crash.  Two things guard against that: the config runs the command under
+--   a small wrapper (/bin/zsh -c "hermes; :"), which gives the shell a
+--   direct child that never stops and leaves the real command freezable; and
+--   resolveFg() only marks a target safe when the parent chain from one ps
+--   call proves it sits BELOW that direct child.  An unwrapped command
+--   therefore loses only the freeze (the glide repaints a little), never the
+--   session.
+--
+-- * THE WINDOW WEARS A TERMINAL PROFILE (v4.4).  M.cfg.profile is applied to
+--   the freshly spawned tab (try/end try: an unimported profile is simply
+--   ignored).  The repo ships "HandyTerminal.terminal", a frosted panel
+--   matching the kitty look (Catppuccin palette, 0.6 background alpha,
+--   blur), imported once by install.sh.  Look only: nothing depends on it.
+--
+-- * THE SYSTEM TITLE BAR IS COVERED, NOT REMOVED (v4.5).  A Terminal window
+--   always carries the system title bar: traffic lights and a centred title,
+--   on an opaque strip whose colour is fixed by the system appearance.
+--   Terminal offers no way to hide it -- no setting, no profile key, no
+--   scripting property, no menu item -- and the window cannot be parked above
+--   the usable-area top to tuck the bar behind the menu bar (measured: a
+--   write of y = top-28 reads back as y = top).  So the module covers it with
+--   a canvas strip exactly the height of the bar, filled with the bar's own
+--   colour (measured #1C1B22 in dark mode): same colour as what it hides, so
+--   the cover is invisible and the only thing that disappears is the chrome.
+--   It is shown only while the drop's own window is focused -- with
+--   autoHideOnBlur off (the default) a panel can sit open while the user
+--   works elsewhere, and an always-on strip would then float over whatever
+--   window happens to be at the top of the screen.
+--
+-- * THE DROP OWNS A KITTY (v5.0).  Terminal.app cannot be made frameless --
+--   its title bar can only be covered (v4.5, below) -- so the default driver
+--   is a kitty the drop OWNS: a CLONE of the kitty bundle under its own
+--   bundle id (/Applications/HandyKitty.app, made by install.sh), which gives
+--   it a separate app identity.  That is the whole trick behind "kitty look
+--   without hijacking my kitty": the clone reads your own
+--   ~/.config/kitty/kitty.conf (theme, opacity, blur, font -- the drop IS the
+--   kitty look), while hs.application:hide() on it hides nothing but the drop.
+--   Your daily kitty is a different app, its windows are never touched, and a
+--   New Window opened from inside the drop lands in the drop's app, not in
+--   yours.
+--
+-- * THE KITTY DRIVER HAS NO LATTICE, NO APPLESCRIPT, NO CHROME (v5.2).  kitty
+--   resizes continuously (measured: every requested height lands exactly,
+--   down to 1px, with no row snapping), so there is nothing to probe:
+--   the lattice is {floor = collapsedHeight, step = 1} and glide frames write
+--   exact heights.  The FULL height slide is back for this driver -- the
+--   window parks to the sliver again and the reveal unrolls the bottom edge
+--   down to open -- because the drop now runs `hermes --tui`, the full-screen
+--   Ink front-end, which re-lays-out for every size.  The classic inline CLI
+--   cannot do this: it reads the terminal grid once and never re-lays-out for
+--   a larger one, and ONE shrink/regrow cycle leaves it destroyed (measured
+--   in an isolated clone: ~5 rows of chrome survive, composer stranded at
+--   the top, and neither Ctrl+L nor /redraw recovers it) -- so a resize-based
+--   drop requires the Ink TUI, full stop.  No freeze is used on this driver:
+--   the Ink app re-rendering per step is the correct look.  The window is
+--   still spawned born-right (remember_window_size=no + initial_window_* in
+--   px) so the command's startup output lands in a full-height grid.  The
+--   window is frameless
+--   (hide_window_decorations=yes in kittyOpts), so there is no title bar and
+--   the chrome shield never shows.  The spawn is a plain process launch of
+--   the clone's binary (no Apple Events, no Automation permission prompt),
+--   the command handed to a LOGIN shell as a single argv element (so the
+--   quoting in the freeze wrapper survives untouched), and the tty comes
+--   from one ps call that walks down from the app's pid to the first
+--   descendant owning a pty.
+--
 -- * The app is only ever hidden when every visible window in it is the
 --   drop's.  If you (or anything else) open another Terminal window, the
 --   module will not sweep or hide it; the drop parks without the app hide.
@@ -83,12 +168,56 @@ local M = {}
 
 -- ------------------------------------------------------------------ config --
 M.cfg = {
-  -- The app the drop lives in and what to run inside it.  "" gives a plain
-  -- interactive shell.  The command runs in the window's own shell (Terminal
-  -- opens your login shell), so the PATH from ~/.zshrc applies, and when the
-  -- command exits you are left at a shell prompt in the same window.
-  app     = "Terminal",
+  -- ----------------------------------------------------------------- driver --
+  -- What the drop runs in.
+  --   "kitty"    -- a kitty the drop OWNS: a clone of your kitty bundle under
+  --                 its own app identity (install.sh makes it), frameless and
+  --                 frosted by your own kitty config.  Hiding it while parked
+  --                 can never touch a kitty window you opened yourself.
+  --   "terminal" -- Terminal.app, which cannot be made frameless: the module
+  --                 covers its title bar instead (coverTitlebar below).
+  driver   = "kitty",
+  -- the app the drop owns (kitty driver: "HandyKitty"; terminal: "Terminal")
+  app      = "HandyKitty",
+  -- driver "kitty": the clone's binary.  NOT your daily kitty -- this is the
+  -- separate bundle install.sh creates (cp -Rc /Applications/kitty.app,
+  -- re-identified, ad-hoc signed); re-run install.sh after a kitty upgrade.
+  kittyBin = "/Applications/HandyKitty.app/Contents/MacOS/kitty",
+  -- driver "kitty": options for the drop window, on top of your own
+  -- kitty.conf (which the clone reads, so theme/opacity/blur/font match your
+  -- kitty exactly).  Frameless, no close confirmation, and quit when the last
+  -- window closes -- cmd+w in the drop then ends the drop, like it looks.
+  kittyOpts = { "hide_window_decorations=yes", "confirm_os_window_close=0",
+                "update_check_interval=0", "macos_quit_when_last_window_closed=yes" },
+  -- every window in the app is the drop's (true for the clone; false for
+  -- Terminal.app, which is shared with windows you open yourself)
+  ownApp   = true,
+  -- kitty driver: when `command` exits, hand the window back to an
+  -- interactive login shell instead of letting it close.  Ctrl+C in the TUI
+  -- then leaves you at a prompt where `hermes` can be run again -- the
+  -- behaviour Terminal.app's `do script` always had (its window is the
+  -- login shell, so the command finishes and the prompt is still there).
+  -- false = the window closes together with the command.
+  shellOnExit = true,
+  -- The command to run inside the drop's window.  "" gives a plain shell.
+  -- It runs in the window's LOGIN shell, so the PATH from ~/.zshrc applies,
+  -- and when the command exits you are left at a shell prompt in the window.
   command = "hermes",
+
+  -- driver "terminal": the Terminal.app profile the drop window is switched
+  -- to right after it is created ("" leaves Terminal's default profile
+  -- alone).  The repo ships hammerspoon/HandyTerminal.terminal -- a frosted
+  -- panel matching the kitty look (Catppuccin palette, background opacity
+  -- 0.6, blur) -- imported once by install.sh or `open
+  -- hammerspoon/HandyTerminal.terminal`.  A profile that is not installed is
+  -- ignored: the drop keeps the default look.  Unused by the kitty driver.
+  profile = "HandyTerminal",
+
+  -- driver "terminal": cover Terminal's own title bar (traffic lights +
+  -- window title) with a same-coloured strip so the drop reads as one clean
+  -- frosted surface.  Only ever active in dark mode (the cover matches the
+  -- dark chrome tone).  Meaningless for kitty: there is nothing to cover.
+  coverTitlebar = true,
 
   -- window
   title        = "HandyTerminal",
@@ -96,8 +225,16 @@ M.cfg = {
   minHeight    = 280,     -- px, floor for the open height
   maxHeight    = 560,     -- px, ceiling for the open height (0 = no ceiling)
   collapsedHeight = 24,   -- px, first-run guess; the real floor is measured
+                          -- (kitty driver: exact by construction -- kitty
+                          -- resizes continuously, so the floor IS this value)
 
-  -- motion
+  -- motion.  Both drivers run the same height reveal -- the top edge stays
+  -- pinned under the menu bar and the bottom edge sweeps down to open, back
+  -- up to close (a drop-down comes DOWN).  v5.1 translated the kitty window
+  -- instead (`travel`); that read backwards.  The resize is safe for the
+  -- kitty driver because the drop runs the full-screen `hermes --tui` Ink
+  -- front-end, which re-lays-out for every size -- the classic inline CLI
+  -- cannot (see the ARCHITECTURE note at the top of this file).
   slide        = 0.50,    -- seconds for the slide in / out
   stepInterval = 0.016,   -- glide tick (16ms = 60fps).  Writes are skipped
                           -- when the lattice value has not changed, so the
@@ -106,6 +243,13 @@ M.cfg = {
                           -- in one frame: a loaded machine slows the slide
                           -- instead of collapsing it into a jump.
   autoHideOnBlur = false, -- slide away when you click into another app
+  freezeSlide  = true,    -- (terminal driver only) SIGSTOP the REPL for the
+                          -- visible glide, so the content is a static picture
+                          -- while the window moves (kills the per-row repaint
+                          -- flicker).  The kitty driver never freezes: the Ink
+                          -- front-end re-renders per step cleanly.
+  prerender    = 0.08,    -- seconds: let the app re-layout at the OPEN size
+                          -- (hidden) before the reveal begins
 
   -- input
   keycode      = 50,      -- ` / ~ on a US layout
@@ -149,6 +293,8 @@ M.trace = {}
 local MQ = 0x48414E4459 -- "HANDY" marker for our own synthetic key events
 local SPAWN_KEY = "handy_terminal_last_spawn"
 local LATTICE_KEY = "handy_terminal_lattice"
+local TTY_KEY = "handy_terminal_tty"
+local FREEZE_KEY = "handy_terminal_frozen"
 
 -- Retained timer helpers.  An unreferenced hs.timer object can be garbage
 -- collected and then simply stops firing (measured: the 5s watchdog died
@@ -192,14 +338,19 @@ end
 -- A geometry readback below this is not physical for a terminal window: while
 -- the app is hidden, AX can report (0,0,0,0) (measured).  Such a read is
 -- INVALID and must never reach the lattice, the glide endpoints or a decision.
+-- Terminal's window minimum is ~124-160px, but kitty shrinks to a few pixels
+-- (measured: 1px is accepted), so the floor of "plausible" follows the driver.
 local MIN_PLAUSIBLE_H = 80
+local function minPlausibleH()
+  return (M.cfg.driver == "kitty") and 4 or MIN_PLAUSIBLE_H
+end
 
 -- validated readback: the window's height, or nil when untrustworthy
 local function frameH(w)
   if not w then return nil end
   local ok, f = pcall(function() return w:frame() end)
   if not ok or not f or type(f.h) ~= "number" then return nil end
-  if f.h < MIN_PLAUSIBLE_H then return nil end
+  if f.h < minPlausibleH() then return nil end
   return f.h
 end
 
@@ -207,6 +358,10 @@ function isOurs(w)
   if not w then return false end
   local a = w:application()
   if not a or a:name() ~= M.cfg.app then return false end
+  -- the clone is the drop's own app: every window in it is ours (this is also
+  -- what makes the parked hide safe -- hiding the app can only ever hide the
+  -- drop).  Terminal.app is shared, so there the title decides.
+  if M.cfg.ownApp then return true end
   local ok, t = pcall(function() return w:title() end)
   local readable = ok and type(t) == "string" and t ~= ""
   if readable then return t:find(M.cfg.title, 1, true) ~= nil end
@@ -267,6 +422,135 @@ local function ensureAppVisible()
   return false
 end
 
+-- ------------------------------------------------------- glide freeze (v4.3) --
+-- Freeze the drop's foreground process for the duration of the visible glide.
+-- See the ARCHITECTURE note: without it the app repaints once per row change
+-- (the "flashing input").  All of this is async and off the gesture path.
+-- (ps moved to /bin on current macOS -- do not hardcode /usr/bin/ps)
+local PS_BIN = (hs.fs.attributes("/bin/ps") and "/bin/ps") or "/usr/bin/ps"
+local FREEZE_MAX_AGE = 2.0
+M.fgz = nil            -- { pid = N, at = epoch } while the app is stopped
+local fgCache          -- { pid = N, comm = ..., at = epoch }
+
+local function kill_async(sig, pid)
+  if not pid then return end
+  local t = hs.task.new("/bin/kill", function() end, { sig, tostring(pid) })
+  pcall(function() t:start() end)
+  keep[t] = true
+end
+
+local function thawNow(why)
+  if not M.fgz then return end
+  local pid = M.fgz.pid
+  M.fgz = nil
+  pcall(function() hs.settings.set(FREEZE_KEY, nil) end)
+  kill_async("-CONT", pid)
+  trace("thaw %d (%s)", pid, why or "?")
+end
+
+local function thawStale()
+  if M.fgz and (hs.timer.secondsSinceEpoch() - M.fgz.at) > FREEZE_MAX_AGE then
+    thawNow("stale")
+  end
+end
+
+-- Find the foreground process on the drop's tty.  The tty is resolved once
+-- through Terminal's scripting interface (slow -- only ever called from the
+-- idle watchdog or at load), then cached in hs.settings; the pid is refreshed
+-- from `ps` (fast, async).
+local function resolveFg()
+  local tty = hs.settings.get(TTY_KEY)
+  if not tty or tty == "" then
+    -- escape locally: asEscape lives further down the file and is not in
+    -- scope here
+    local esc = function(s) return (tostring(s):gsub("\\", "\\\\"):gsub('"', '\\"')) end
+    local script = string.format(
+      "osascript -e 'tell application \"%s\"' " ..
+      "-e 'repeat with w in windows' " ..
+      "-e 'if (name of w contains \"%s\") then return tty of selected tab of w' " ..
+      "-e 'end repeat' -e 'return \"\"' -e 'end tell'",
+      esc(M.cfg.app), esc(M.cfg.title))
+    local t = hs.task.new("/bin/sh", function(code, out)
+      out = tostring(out or ""):gsub("%s+$", "")
+      if out ~= "" and out:find("tty", 1, true) then
+        hs.settings.set(TTY_KEY, out)
+        resolveFg()
+      end
+    end, { "-c", script })
+    pcall(function() t:start() end)
+    keep[t] = true
+    return
+  end
+  -- One ps call answers everything: who is on the tty, who is in the
+  -- foreground (stat "+"), who is the session leader (stat "s" -- the `login`
+  -- process), and the parent chain (needed for the safety rule below).
+  --
+  -- Target = the DEEPEST foreground process: with the wrapper both the
+  -- wrapper and the command sit in the foreground process group, and the one
+  -- worth freezing is the command -- the newer, higher pid.  Compare pids
+  -- explicitly rather than trusting ps output order.
+  --
+  -- Safety: stopping a process that IS the login shell's own child is the
+  -- trap the v4.4 header note describes -- the stop is survivable, the
+  -- resume is not.  Safe exactly when the target's GRANDPARENT is not the
+  -- session leader: true one or more levels below the shell's direct child
+  -- (the wrapper), true for the shell itself, false for an unwrapped
+  -- command.  When the chain cannot be established the target stays marked
+  -- unsafe: no freeze, but the session always survives.
+  local t = hs.task.new(PS_BIN, function(code, out)
+    local parent, target, leader = {}, nil, nil
+    for line in tostring(out or ""):gmatch("[^\n]+") do
+      local p, pp, stat, c = line:match("^%s*(%d+)%s+(%d+)%s+(%S+)%s+(.*)$")
+      if p then
+        p, pp = tonumber(p), tonumber(pp)
+        parent[p] = pp
+        if stat:find("s", 1, true) then leader = p end
+        if stat:find("+", 1, true) and (not target or p > target.pid) then
+          target = { pid = p, comm = c }
+        end
+      end
+    end
+    if not target then return end
+    local g1 = parent[target.pid]
+    if M.cfg.driver == "kitty" then
+      -- kitty's shape is login/shell (the session leader) -> wrapper ->
+      -- command, so "the grandparent is not the leader" would reject the
+      -- command (its GRANDparent IS the leader).  What must never be stopped
+      -- is the leader's DIRECT child -- the interactive shell would see its
+      -- own child stop, reclaim the tty and re-prompt -- so a kitty target is
+      -- accepted only two or more levels below the leader.  The config's
+      -- wrapper puts the command exactly there; a bare command stays
+      -- unfrozen, as in terminal mode.
+      target.safe = (leader ~= nil) and (target.pid ~= leader)
+                    and (g1 ~= nil) and (g1 ~= leader)
+    else
+      target.safe = (leader ~= nil) and (g1 ~= nil) and (parent[g1] ~= leader)
+    end
+    target.at = hs.timer.secondsSinceEpoch()
+    fgCache = target
+  end, { "-t", tty:gsub("^/dev/", ""), "-o", "pid=,ppid=,stat=,comm=" })
+  pcall(function() t:start() end)
+  keep[t] = true
+end
+
+local function freezeNow()
+  if M.cfg.freezeSlide == false then return false end
+  thawStale()
+  local pid = fgCache and fgCache.pid
+  if not pid then resolveFg() return false end
+  -- only freeze targets whose resume is proven safe (see resolveFg); an
+  -- unwrapped command costs the freeze, never the session
+  if fgCache.safe ~= true then
+    trace("freeze skipped for pid %d (resume not provably safe -- see the command in the config)", pid)
+    return false
+  end
+  M.fgz = { pid = pid, at = hs.timer.secondsSinceEpoch() }
+  pcall(function() hs.settings.set(FREEZE_KEY, M.fgz) end)
+  kill_async("-STOP", pid)
+  trace("freeze %d", pid)
+  return true
+end
+
 -- --------------------------------------------------------------- screen math --
 local function screenFor()
   if M.cfg.screen == "mouse" then
@@ -312,7 +596,11 @@ end
 -- screen (display scale changes row pixels), refreshed at every park.
 M.lattice = {}
 do
-  local ok, saved = pcall(function() return hs.settings.get(LATTICE_KEY) end)
+  -- kitty resizes continuously, so there is no lattice to carry over: loading
+  -- the Terminal one would quantize kitty's glide to 15px steps and park at
+  -- Terminal's 124px floor.  (Switch back to the terminal driver and it is
+  -- re-probed -- visible, once -- as usual.)
+  local ok, saved = M.cfg.driver == "kitty" and false or pcall(function() return hs.settings.get(LATTICE_KEY) end)
   if ok and type(saved) == "table" then
     -- sanity-filter whatever was on disk: a corrupted save (floor=0) must not
     -- survive a reload
@@ -329,6 +617,11 @@ local function saveLattice()
   pcall(function() hs.settings.set(LATTICE_KEY, M.lattice) end)
 end
 
+-- forward declaration: the chrome shield lives further down (it needs
+-- findWindow), and the lattice probe -- which appears earlier -- asks it to
+-- keep the title bar covered during its brief visible moments.
+local syncShield
+
 -- Probe the lattice for `w` on screen `scr`.  ALWAYS with the app visible:
 -- hidden-app geometry reads are unreliable (measured: they return (0,0,0,0)),
 -- and a single bad read used to poison the lattice to floor=0, after which
@@ -336,9 +629,20 @@ end
 -- or below the floor cause no visible change; a re-probe is rare (first run,
 -- font change, or a failed sanity check) and at most blips one row.
 local function probeLattice(scr, w)
+  if M.cfg.driver == "kitty" then
+    -- kitty resizes continuously (measured: every height lands exactly, down
+    -- to 1px, with no row snapping), so there is no lattice to discover:
+    -- {floor, step = 1} is exact, the probe -- which briefly shows the app --
+    -- is never needed, and nothing is cached or saved.
+    local f = math.max(1, M.cfg.collapsedHeight or 24)
+    return { floor = f, step = 1, base = f, at = os.time() }
+  end
   local key = scr and scr:id() and tostring(scr:id()) or "?"
   local prev = M.lattice[key]
   local rehide = ensureAppVisible()
+  -- the probe briefly makes the app visible: keep the chrome covered while it
+  -- is (syncShield decides from the window's actual state)
+  if syncShield then syncShield(w) end
   local full, usable = scr:fullFrame(), scr:frame()
   local x, top, wd = full.x, usable.y, full.w
   local function req(h)
@@ -365,6 +669,7 @@ local function probeLattice(scr, w)
       tostring(floor), tostring(step))
     if prev and prev.floor then w:setFrame({ x = x, y = top, w = wd, h = prev.floor }, 0) end
     if rehide then local a = currentApp() if a then pcall(function() a:hide() end) end end
+    if syncShield then syncShield(w) end
     return prev
   end
   local L = { floor = math.floor(floor), step = step, base = math.floor(base or floor), at = os.time() }
@@ -372,6 +677,7 @@ local function probeLattice(scr, w)
   saveLattice()
   req(L.floor)
   if rehide then local a = currentApp() if a then pcall(function() a:hide() end) end end
+  if syncShield then syncShield(w) end
   trace("lattice %s: floor=%d step=%d", key, L.floor, L.step)
   return L
 end
@@ -403,8 +709,176 @@ local function findWindow()
   cache = nil
 end
 
+-- ------------------------------------------------------------ chrome shield --
+-- See the v4.5 architecture note: Terminal's title bar cannot be removed, so
+-- it is covered with a canvas strip in the bar's own colour.  The strip is
+-- deliberately NOT mouse-transparent: it eats clicks in its area, which means
+-- the traffic lights underneath it stay unclickable (an invisible close
+-- button under the user's pointer is a trap) and the window cannot be dragged
+-- by a bar nobody can see anymore.  It never activates: clickActivating(false)
+-- keeps focus on the terminal.
+local shield
+local TITLEBAR_H_FALLBACK = 32
+
+local function ensureShield()
+  if shield then return shield end
+  local c = hs.canvas.new({ x = 0, y = 0, w = 10, h = 10 })
+  c[1] = {
+    type = "rectangle",
+    action = "fill",
+    fillColor = { red = 0x1C / 255, green = 0x1B / 255, blue = 0x22 / 255 },
+  }
+  c:level(hs.canvas.windowLevels.normal + 1) -- above the window, below the menu bar
+  c:clickActivating(false)
+  shield = c
+  M.shield = c -- retained: an unreferenced canvas is collected and dies
+  return shield
+end
+
+local function hideShield()
+  if shield then pcall(function() shield:hide() end) end
+end
+
+-- Height of Terminal's title bar: the content area's top edge minus the
+-- window's top edge, read from Accessibility.  Only trustworthy while the
+-- window is VISIBLE (hidden-app AX frames lie -- see the architecture note);
+-- nil means "keep the fallback".
+local function measureTitlebarH(w)
+  local okw, el = pcall(function() return hs.axuielement.windowElement(w) end)
+  if not okw or not el then return nil end
+  local okf, f = pcall(function() return w:frame() end)
+  if not okf or not f or type(f.y) ~= "number" then return nil end
+  local okc, kids = pcall(function() return el:attributeValue("AXChildren") end)
+  if not okc or type(kids) ~= "table" then return nil end
+  for _, c in ipairs(kids) do
+    local okr, role = pcall(function() return c:attributeValue("AXRole") end)
+    if okr and role == "AXSplitGroup" then
+      local okk, cf = pcall(function() return c:attributeValue("AXFrame") end)
+      if okk and type(cf) == "table" and type(cf.y) == "number" then
+        local d = math.floor(cf.y - f.y + 0.5)
+        if d >= 10 and d <= 80 then return d end -- sanity band
+      end
+    end
+  end
+  return nil
+end
+
+-- Decide from the window's ACTUAL state whether the cover belongs on screen.
+-- `force` skips the focus test for the paths that are focusing the window
+-- themselves (focus() lands a beat after the call).  Cheap: a handful of
+-- attribute reads, called on state changes only, never per frame.
+function syncShield(w, force)
+  if M.cfg.driver ~= "terminal" then hideShield() return end -- kitty: no chrome at all
+  if M.cfg.coverTitlebar == false then hideShield() return end
+  if M.darkUI == nil then
+    local ok, style = pcall(function() return hs.host.interfaceStyle and hs.host.interfaceStyle() end)
+    M.darkUI = ok and (tostring(style) == "Dark")
+  end
+  if not M.darkUI then hideShield() return end -- light chrome: no cover for it
+  w = w or findWindow()
+  if not w then hideShield() return end
+  local app = currentApp()
+  if app then
+    local okh, hid = pcall(function() return app:isHidden() end)
+    if okh and hid then hideShield() return end
+  end
+  local okv, vis = pcall(function() return w:isVisible() end)
+  if not okv or not vis then hideShield() return end
+  if not force then
+    -- the drop's cover is only correct while the drop is really in front:
+    --  * another app in front means the bar area belongs to THAT app's window,
+    --    and an always-on strip would be drawn across its top edge;
+    --  * another of the app's own windows in front means the same thing for
+    --    that window.
+    local fa = hs.application.frontmostApplication()
+    local okn, fname = pcall(function() return fa and fa:name() end)
+    if not okn or fname ~= M.cfg.app then hideShield() return end
+    local fw = hs.window.focusedWindow()
+    local okid, id = pcall(function() return w:id() end)
+    if not (fw and okid and id and fw:id() == id) then hideShield() return end
+  end
+  local okf, f = pcall(function() return w:frame() end)
+  if not okf or not f then hideShield() return end
+  local s = ensureShield()
+  s:frame({ x = f.x, y = f.y, w = f.w, h = M.titlebarH or TITLEBAR_H_FALLBACK })
+  if not s:isShowing() then s:show() end
+end
+M.syncShield = syncShield -- for M.debug()/manual inspection
+
+-- Focus events are not synchronous with the activation they describe: an app
+-- that was just activated reports as frontmost a beat later, and a re-check
+-- fired too early concludes "not us" and leaves the cover off.  So every
+-- trigger re-evaluates on a small ladder instead of once.
+local function syncSoon()
+  after(0.05, function() syncShield() end)
+  after(0.35, function() syncShield() end)
+  after(0.90, function() syncShield() end)
+end
+
 local function asEscape(s)
   return (s:gsub("\\", "\\\\"):gsub('"', '\\"'))
+end
+
+-- Cache the tty of a SPECIFIC window (by id).  The generic resolution in
+-- resolveFg() picks the first window carrying the drop's title, which is the
+-- wrong window the moment more than one exists -- and after a respawn it can
+-- still pick the stale one, leaving the freeze (and the kill path) aimed at a
+-- tty that no longer belongs to the drop.  Called at adoption, where the
+-- window is known exactly.
+local function resolveTtyFor(win)
+  if M.cfg.driver == "kitty" then
+    -- No AppleScript on this path either: one ps call, walking down from the
+    -- app's pid to the first descendant that owns a pty.  kitty's shape is
+    -- kitty -> login/shell (the session leader, ttysNNN) -> the command, so
+    -- the first hit is the shell's tty, which is the tty every process in the
+    -- window shares.
+    local app = currentApp()
+    local root = app and app:pid()
+    if not root then return end
+    local t = hs.task.new(PS_BIN, function(code, out)
+      local kids, ttyOf = {}, {}
+      for line in tostring(out or ""):gmatch("[^\n]+") do
+        local p, pp, tty = line:match("^%s*(%d+)%s+(%d+)%s+(%S+)")
+        if p then
+          p, pp = tonumber(p), tonumber(pp)
+          ttyOf[p] = tty
+          kids[pp] = kids[pp] or {}
+          kids[pp][#kids[pp] + 1] = p
+        end
+      end
+      local queue, seen = { root }, {}
+      while #queue > 0 do
+        local pid = table.remove(queue, 1)
+        if not seen[pid] then
+          seen[pid] = true
+          local tty = ttyOf[pid]
+          if tty and tty ~= "??" and tty ~= "-" then
+            hs.settings.set(TTY_KEY, "/dev/" .. tty)
+            resolveFg()
+            return
+          end
+          for _, k in ipairs(kids[pid] or {}) do queue[#queue + 1] = k end
+        end
+      end
+    end, { "-eo", "pid=,ppid=,tty=" })
+    pcall(function() t:start() end)
+    keep[t] = true
+    return
+  end
+  local okid, id = pcall(function() return win:id() end)
+  if not okid or not id then return end
+  local script = string.format(
+    "osascript -e 'tell application \"%s\" to return tty of selected tab of window id %d'",
+    asEscape(M.cfg.app), id)
+  local t = hs.task.new("/bin/sh", function(code, out)
+    out = tostring(out or ""):gsub("%s+$", "")
+    if out ~= "" and out:find("tty", 1, true) then
+      hs.settings.set(TTY_KEY, out)
+      resolveFg()
+    end
+  end, { "-c", script })
+  pcall(function() t:start() end)
+  keep[t] = true
 end
 
 local spawnTimer
@@ -423,6 +897,9 @@ local function watchForNewWindow(tries)
     if spawnTimer then spawnTimer:stop() spawnTimer = nil end
     spawnBefore = nil
     cache = found
+    -- the tty cache must follow THIS window, not whichever one carries the
+    -- title first (see resolveTtyFor)
+    resolveTtyFor(found)
     local gm = geom(M.screen or M.screenHint or screenFor())
     -- Give the window its full size FIRST, while everything is still in plain
     -- sight (the command starts in a full-height grid; spawned one row tall,
@@ -431,6 +908,13 @@ local function watchForNewWindow(tries)
     -- only then hide the app -- the window and all of this become invisible
     -- from here on, and a pull-down during the settle still works.
     found:setFrame({ x = gm.x, y = gm.top, w = gm.w, h = gm.openH }, 0)
+    -- measure the title bar height while the window is VISIBLE (hidden-app AX
+    -- frames lie) and let the cover hide the chrome from the very first frame
+    -- (terminal driver only: a kitty window has no title bar to cover)
+    if M.cfg.driver == "terminal" then
+      M.titlebarH = measureTitlebarH(found) or M.titlebarH
+    end
+    syncShield(found)
     local scr = M.screen or M.screenHint or screenFor()
     if not latticeFor(scr) then probeLattice(scr, found) end
     hideAppIfOurs(found:application(), found)
@@ -446,6 +930,16 @@ local function watchForNewWindow(tries)
     -- against a fresh (visible) measurement if it does not land.
     after(6.0, function()
       if M.state ~= "hidden" then return end
+      if M.cfg.driver == "kitty" then
+        -- Park the kitty window to the sliver too: the Ink front-end
+        -- re-lays-out for any size, so the shrink is safe even while the
+        -- command settles (the app is hidden, so none of this is visible).
+        local floor = math.max(1, math.floor((M.cfg.collapsedHeight or 24) + 0.5))
+        found:setFrame({ x = gm.x, y = gm.top, w = gm.w, h = floor }, 0)
+        if hideAppIfOurs(found:application(), found) then hideShield() end
+        trace("settled; kitty window parked at %dpx", floor)
+        return
+      end
       local L = latticeFor(scr)
       if not L then L = probeLattice(scr, found) end
       local floor = (L and L.floor) or gm.collapsedH
@@ -455,7 +949,7 @@ local function watchForNewWindow(tries)
         L = probeLattice(scr, found)      -- font or scale changed: re-measure
         if L then found:setFrame({ x = gm.x, y = gm.top, w = gm.w, h = L.floor }, 0) end
       end
-      hideAppIfOurs(found:application(), found)
+      if hideAppIfOurs(found:application(), found) then hideShield() end
       trace("parked; floor is %dpx", (L and L.floor) or -1)
     end)
     M.state = "hidden"
@@ -474,6 +968,10 @@ function M.spawn()
   if findWindow() then return end
   local last = hs.settings.get(SPAWN_KEY) or 0
   if os.time() - last < 15 then return end             -- do not spam-respawn
+  -- chrome tone follows the system appearance; refresh it here so the cover
+  -- can bow out on a light system instead of drawing a dark band
+  local okstyle, style = pcall(function() return hs.host.interfaceStyle and hs.host.interfaceStyle() end)
+  M.darkUI = okstyle and (tostring(style) == "Dark")
   local cmd = (M.cfg.command and M.cfg.command ~= "") and M.cfg.command or "true"
   -- Record which windows already exist: the newborn is adopted by id, which
   -- works even if the custom title never lands on it.
@@ -482,20 +980,123 @@ function M.spawn()
     local okid, id = pcall(function() return w:id() end)
     if okid and id then spawnBefore[id] = true end
   end
+  if M.cfg.driver == "kitty" then
+    -- Launch the clone's binary directly: no AppleScript, no Automation
+    -- permission, no "wants to control Terminal" prompt.  The command goes to
+    -- a LOGIN shell as ONE argv element, so the quoting inside it (the freeze
+    -- wrapper) survives untouched -- there is no shell layer in between to
+    -- mangle it.  --detach: the app survives this launcher.
+    --
+    -- THE SHELL TAIL.  Terminal.app's `do script` runs the command in an
+    -- INTERACTIVE shell, so quitting the command (Ctrl+C in the TUI) always
+    -- leaves you at a prompt in the same window.  `zsh -lic '<cmd>'` does not:
+    -- the shell exits with the command, the window closes, the app quits --
+    -- the panel vanishes where the user expected their terminal back
+    -- (measured: exactly that, in an isolated clone).  So the command is
+    -- followed by `exec /bin/zsh -li`: a real interactive login shell takes
+    -- over the window, and quitting hermes drops you at a prompt where
+    -- `hermes` can simply be run again (verified: Ctrl+C -> prompt, hermes ->
+    -- fresh TUI, Ctrl+C -> prompt, window alive throughout).  shellOnExit
+    -- = false turns the tail off, and then the window closes with the command
+    -- -- Terminal's old `command` behaviour before `do script`.
+    local bin = M.cfg.kittyBin
+    if not (bin and hs.fs.attributes(bin)) then
+      trace("kitty binary missing (%s); not spawning", tostring(bin))
+      return
+    end
+    local cmd
+    if not M.cfg.command or M.cfg.command == "" then
+      cmd = "exec /bin/zsh -li"          -- a plain shell in the window
+    else
+      cmd = M.cfg.command
+      if M.cfg.shellOnExit ~= false then
+        cmd = cmd .. "; exec /bin/zsh -li"
+      end
+    end
+    local args = { "--detach" }
+    for _, o in ipairs(M.cfg.kittyOpts or {}) do
+      args[#args + 1] = "-o"
+      args[#args + 1] = o
+    end
+    -- BORN AT THE DROP'S REAL SIZE.  Two measured facts about the hermes TUI
+    -- drive this: (1) it reads the terminal grid once, near startup, and
+    -- never re-lays-out for a LARGER grid afterwards (shrinks stick, growth
+    -- is ignored -- so an app born one row tall keeps its one-row layout
+    -- forever); (2) kitty's default remember_window_size=yes makes the clone
+    -- open at the last REMEMBERED geometry, which is the parked sliver --
+    -- so without these flags the app is born one row tall on every spawn.
+    -- With remember_window_size=no plus the open geometry in pixels (kitty
+    -- takes px here), the window exists at the exact open size before the
+    -- command's first paint, and the park/show below never resize it again.
+    local gm0 = geom(M.screen or M.screenHint or screenFor())
+    -- kitty parses these values as integers: hs frames arrive as floats
+    -- ("1920.0"), and kitty refuses the whole config -- the window lands on a
+    -- "Errors parsing configuration" screen and your command never starts.
+    local wpx = math.floor(gm0.w + 0.5)
+    local hpx = math.floor(gm0.openH + 0.5)
+    args[#args + 1] = "-o"
+    args[#args + 1] = "remember_window_size=no"
+    args[#args + 1] = "-o"
+    args[#args + 1] = "initial_window_width=" .. wpx
+    args[#args + 1] = "-o"
+    args[#args + 1] = "initial_window_height=" .. hpx
+    args[#args + 1] = "-T"
+    args[#args + 1] = M.cfg.title
+    args[#args + 1] = "/bin/zsh"
+    args[#args + 1] = "-lic"
+    args[#args + 1] = cmd
+    trace("spawning drop kitty (%s)", bin)
+    local t = hs.task.new(bin, function(code)
+      trace("drop kitty launcher exited (%s)", tostring(code))
+    end, args)
+    pcall(function() t:start() end)
+    keep[t] = true
+    hs.settings.set(SPAWN_KEY, os.time())
+    local tries = 0
+    spawnTimer = hs.timer.doEvery(0.05, function()
+      tries = tries + 1
+      watchForNewWindow(tries)
+    end)
+    return
+  end
+  local cmd = (M.cfg.command and M.cfg.command ~= "") and M.cfg.command or "true"
   -- AppleScript: open a Terminal window, run the command in its shell, and
   -- tag the window with a stable custom title so the module finds it again.
+  -- The tab is switched to M.cfg.profile (if set) in the same pass, so the
+  -- drop is frosted from its very first frame; try/end try means a profile
+  -- that was never imported cannot stop the window from being created.
+  local profileBlock = ""
+  if M.cfg.profile and M.cfg.profile ~= "" then
+    profileBlock = string.format(
+      "try\nset current settings of t to settings set \"%s\"\nend try\n",
+      asEscape(M.cfg.profile))
+  end
+  -- The script is written to a FILE and run from there, not handed around as
+  -- `osascript -e` fragments: with -e every fragment travels through a shell
+  -- that has to quote it, and the command legitimately contains single quotes
+  -- (the config's freeze wrapper).  A plain .applescript file leaves no shell
+  -- layer to mangle that quoting.
   local script = string.format(
-    "osascript -e 'tell application \"%s\"' " ..
-    "-e 'set t to do script \"%s\"' " ..
-    "-e 'set custom title of t to \"%s\"' " ..
-    "-e 'set title displays custom title of t to true' " ..
-    "-e 'end tell'",
-    M.cfg.app, asEscape(cmd), asEscape(M.cfg.title))
+    "tell application \"%s\"\n" ..
+    "set t to do script \"%s\"\n" ..
+    "set custom title of t to \"%s\"\n" ..
+    "set title displays custom title of t to true\n" ..
+    "%s" ..
+    "end tell\n",
+    M.cfg.app, asEscape(cmd), asEscape(M.cfg.title), profileBlock)
   trace("spawning drop terminal (%s)", M.cfg.app)
+  local spath = (hs.fs.temporaryDirectory() or "/tmp") .. "/handy_terminal_spawn.applescript"
+  local fh = io.open(spath, "w")
+  if not fh then
+    trace("cannot write %s; not spawning", spath)
+    return
+  end
+  fh:write(script)
+  fh:close()
   -- Run it backgrounded on purpose: the first time this runs, macOS may put up
   -- its one-time "wants to control Terminal" consent prompt, and a foreground
   -- osascript would block Hammerspoon's main thread until the user answers.
-  local out = hs.execute(script .. " >/dev/null 2>&1 &") or ""
+  local out = hs.execute(string.format("osascript '%s' >/dev/null 2>&1 &", spath)) or ""
   hs.settings.set(SPAWN_KEY, os.time())
   local tries = 0
   spawnTimer = hs.timer.doEvery(0.05, function()
@@ -506,12 +1107,55 @@ function M.spawn()
 end
 
 function M.kill()
+  if M.cfg.driver == "kitty" then
+    -- Quitting the clone IS the reset: the drop's session goes with it, and
+    -- your own kitty is a different app, so nothing of yours is involved.
+    trace("quitting the drop kitty")
+    pcall(function() hs.settings.set(TTY_KEY, nil) end)
+    local app = currentApp()
+    if app then
+      pcall(function() app:kill() end)
+      after(1.0, function()
+        local a = currentApp()
+        if a then pcall(function() a:kill9() end) end
+      end)
+    end
+    cache = nil
+    M.collapsedActual = nil
+    return
+  end
   trace("closing drop terminal window")
-  hs.execute(string.format(
-    "osascript -e 'tell application \"%s\" to close (every window whose name contains \"%s\")'",
-    M.cfg.app, asEscape(M.cfg.title)))
-  cache = nil
-  M.collapsedActual = nil
+  local function closeWindows()
+    hs.execute(string.format(
+      "osascript -e 'tell application \"%s\" to close (every window whose name contains \"%s\")'",
+      M.cfg.app, asEscape(M.cfg.title)))
+    cache = nil
+    M.collapsedActual = nil
+  end
+  -- A Terminal window with a live process cannot be closed from AppleScript:
+  -- the app puts up its "processes are still running" sheet and the close
+  -- silently does nothing -- which is how a dead drop window survives a
+  -- reset.  Hang up on everything on the tab's tty first (a HUP to a stopped
+  -- process is only queued, so the CONT comes first), then close the now-empty
+  -- window; the watchdog respawns the drop from scratch.
+  local tty = hs.settings.get(TTY_KEY)
+  if tty and tty ~= "" then
+    pcall(function() hs.settings.set(TTY_KEY, nil) end)
+    local t = hs.task.new(PS_BIN, function(code, out)
+      for line in tostring(out or ""):gmatch("[^\n]+") do
+        local p = line:match("^%s*(%d+)%s*$")
+        if p then
+          kill_async("-CONT", tonumber(p))
+          kill_async("-HUP", tonumber(p))
+        end
+      end
+      after(0.6, closeWindows)
+    end, { "-t", tty:gsub("^/dev/", ""), "-o", "pid=" })
+    pcall(function() t:start() end)
+    keep[t] = true
+    return
+  end
+  closeWindows()
 end
 
 -- -------------------------------------------------------------- the glide ---
@@ -605,6 +1249,37 @@ function M.show()
   M.state = "showing"
   local scr = freshScreen()
   M.screen = scr
+  if M.cfg.driver == "kitty" then
+    -- HEIGHT REVEAL -- the classic drop motion: the top edge stays pinned
+    -- under the menu bar and the bottom edge sweeps DOWN as the height
+    -- grows (a drop-down comes down; a translated top-pinned panel could
+    -- only ever rise into place, which reads backwards).  Safe for this
+    -- driver because the drop runs the full-screen `hermes --tui` Ink
+    -- front-end, which re-lays-out for every size (measured: a 28-step
+    -- shrink/regrow storm leaves it perfect; the classic inline CLI went
+    -- blank after one cycle).  No freeze either -- the app re-rendering
+    -- per step is the correct look here.
+    local gm = geom(scr)
+    local h = math.floor(gm.openH + 0.5)
+    local floor = math.max(1, math.floor((M.cfg.collapsedHeight or 24) + 0.5))
+    gm.lat, gm.collapsedH = { floor = floor, step = 1 }, floor
+    -- the park left the window at the floor (invisible -- the app is
+    -- hidden): unhide it there, re-assert the floor while visible (hidden
+    -- writes normally land, but focus() lands a beat later and one extra
+    -- instant write is free), then glide the height up
+    w:setFrame({ x = gm.x, y = gm.top, w = gm.w, h = floor }, 0)
+    w:application():unhide()
+    w:raise()
+    w:focus()
+    w:setFrame({ x = gm.x, y = gm.top, w = gm.w, h = floor }, 0)
+    M.openH = gm.openH
+    trace("show (kitty, height glide %d -> %d)", floor, h)
+    glide(w, gm, floor, h, M.cfg.slide, function()
+      M.state = "shown"
+      pcall(function() if w:isVisible() then w:focus() end end)
+    end, "show")
+    return
+  end
   local gm = geom(scr)
   -- Floor comes from the VALIDATED lattice, never from a readback of the
   -- hidden window (those can be (0,0,0,0) and once poisoned the whole chain).
@@ -615,28 +1290,53 @@ function M.show()
     floorHere = (L and L.floor) or math.max(1, M.cfg.collapsedHeight or 24)
   end
   gm.lat, gm.collapsedH = L, floorHere
-  -- 1) Park geometry + snap to the target screen in ONE instant write while
-  --    the app is hidden: cross-screen moves are never part of the visible
-  --    motion (that was the "diagonal slide between monitors").
-  w:setFrame({ x = gm.x, y = gm.top, w = gm.w, h = floorHere }, 0)
-  -- 2) Reveal, then RE-ASSERT the floor frame while visible: hidden writes
-  --    normally land, but this costs one instant write and rules out any
-  --    stale/quantized geometry being on screen at the start of the glide.
-  w:application():unhide()
-  w:setFrame({ x = gm.x, y = gm.top, w = gm.w, h = floorHere }, 0)
-  w:raise()
-  w:focus()
   local openExact = gm.openH
   if L and L.step > 0 then
     -- land on the largest lattice value at or below the open height
     openExact = L.floor + math.floor((gm.openH - L.floor) / L.step) * L.step
   end
-  trace("show on %s: %d -> %d", tostring(scr:name()), floorHere, openExact)
-  glide(w, gm, floorHere, openExact, M.cfg.slide, function()
-    M.state = "shown"
-    M.openH = openExact
-    pcall(function() if w:isVisible() then w:focus() end end)
-  end, "show")
+  thawStale()
+  local pre = (M.cfg.freezeSlide ~= false) and (M.cfg.prerender or 0.08) or 0
+  if pre > 0 then
+    -- Pre-render while still hidden: sharpen the window to its OPEN size so
+    -- the app lays its UI out for the size it is about to have.  Its repaint
+    -- here is invisible (the app is hidden); freezing BEFORE the reveal then
+    -- keeps the layout static through the whole visible glide.
+    w:setFrame({ x = gm.x, y = gm.top, w = gm.w, h = openExact }, 0)
+  end
+  after(pre, function()
+    local frozen = pre > 0 and freezeNow() or false
+    after(frozen and 0.02 or 0, function()
+      -- 1) Park geometry + snap to the target screen in ONE instant write
+      --    while the app is hidden: cross-screen moves are never part of the
+      --    visible motion (that was the "diagonal slide between monitors").
+      w:setFrame({ x = gm.x, y = gm.top, w = gm.w, h = floorHere }, 0)
+      -- 2) Reveal, then RE-ASSERT the floor frame while visible: hidden
+      --    writes normally land, but this costs one instant write and rules
+      --    out any stale/quantized geometry being on screen at the start of
+      --    the glide.
+      w:application():unhide()
+      w:setFrame({ x = gm.x, y = gm.top, w = gm.w, h = floorHere }, 0)
+      w:raise()
+      w:focus()
+      -- measure the bar height here too: the value is only trustworthy while
+      -- the window is visible, and a show is exactly that moment
+      M.titlebarH = measureTitlebarH(w) or M.titlebarH
+      syncShield(w, true) -- forced: focus() lands a beat after this line
+      trace("show on %s: %d -> %d%s", tostring(scr:name()), floorHere, openExact,
+        frozen and " frozen" or "")
+      glide(w, gm, floorHere, openExact, M.cfg.slide, function()
+        M.state = "shown"
+        M.openH = openExact
+        -- the app re-lays-out once at the destination size (its pending
+        -- SIGWINCHes coalesced into one); this repaint is a no-op because
+        -- the buffer was pre-rendered at exactly this size
+        thawNow("show done")
+        pcall(function() if w:isVisible() then w:focus() end end)
+        syncShield(w, true)
+      end, "show")
+    end)
+  end)
 end
 
 function M.hide()
@@ -644,6 +1344,36 @@ function M.hide()
   local w = findWindow()
   if not w then M.state = "hidden" return end
   stopGlide()
+  if M.cfg.driver == "kitty" then
+    -- HEIGHT RETRACT (mirror of M.show): the height glides back down to the
+    -- sliver -- the bottom edge sweeping up -- and the app hides once nothing
+    -- can be seen.  No freeze: the Ink front-end re-renders per step cleanly
+    -- (see the measured notes in M.show).
+    local scr = M.screen or M.screenHint or screenFor()
+    local gm = geom(scr)
+    local floor = math.max(1, math.floor((M.cfg.collapsedHeight or 24) + 0.5))
+    gm.lat, gm.collapsedH = { floor = floor, step = 1 }, floor
+    -- a validated live readback, but never lower than the last known-good
+    -- open height (a stale readback of the parked sliver while the panel is
+    -- really open would make the glide a no-op and the close a teleport)
+    local h0 = math.max(frameH(w) or 0, M.openH or 0, floor)
+    M.state = "hiding"
+    trace("hide (kitty, height glide %d -> %d)", h0, floor)
+    glide(w, gm, h0, floor, M.cfg.slide, function()
+      M.state = "hidden"
+      M.openH = nil
+      w:setFrame({ x = gm.x, y = gm.top, w = gm.w, h = floor }, 0)
+      if hideAppIfOurs(w:application(), w) then hideShield() else syncShield(w) end
+      local pw = M.prevWindow
+      M.prevWindow = nil
+      if pw then
+        pcall(function()
+          if pw:isVisible() then pw:focus() else pw:application():activate() end
+        end)
+      end
+    end, "hide")
+    return
+  end
   -- always use the screen we were shown on: once the window is parked the app
   -- is hidden and w:screen() can report a different display
   local scr = M.screen or M.screenHint or screenFor()
@@ -660,31 +1390,44 @@ function M.hide()
   -- the first frame (16ms) before descending smoothly.
   local hcur = frameH(w)
   local h0 = math.max(hcur or 0, M.openH or 0, floor)
-  trace("hide on %s: %d -> %d", tostring(scr:name()), h0, floor)
-  glide(w, gm, h0, floor, M.cfg.slide, function()
-    M.state = "hidden"
-    M.openH = nil
-    w:setFrame({ x = gm.x, y = gm.top, w = gm.w, h = floor }, 0)
-    -- settle, then validate the parked height WHILE still visible (readbacks
-    -- are only trustworthy while the app is up); re-measure if it drifted,
-    -- and only then hide the app
-    after(0.10, function()
-      local f = frameH(w)
-      local L2 = M.lattice[tostring(scr:id())]
-      if f and L2 and math.abs(f - L2.floor) > 3 then
-        L2 = probeLattice(scr, w)
-        if L2 then w:setFrame({ x = gm.x, y = gm.top, w = gm.w, h = L2.floor }, 0) end
-      end
-      hideAppIfOurs(w:application(), w)
-    end)
-    local pw = M.prevWindow
-    M.prevWindow = nil
-    if pw then
-      pcall(function()
-        if pw:isVisible() then pw:focus() else pw:application():activate() end
+  thawStale()
+  -- Freeze the app for the visible descent: the buffer holds the open-size
+  -- layout, the window shrinks over a static picture, and the app is not
+  -- resumed until AFTER it is hidden again -- so its re-layout repaint for
+  -- the small size is never seen.
+  local frozen = freezeNow()
+  trace("hide on %s: %d -> %d%s", tostring(scr:name()), h0, floor,
+    frozen and " frozen" or "")
+  after(frozen and 0.02 or 0, function()
+    glide(w, gm, h0, floor, M.cfg.slide, function()
+      M.state = "hidden"
+      M.openH = nil
+      w:setFrame({ x = gm.x, y = gm.top, w = gm.w, h = floor }, 0)
+      -- settle, then validate the parked height WHILE still visible
+      -- (readbacks are only trustworthy while the app is up); re-measure if
+      -- it drifted, and only then hide the app
+      after(0.10, function()
+        local f = frameH(w)
+        local L2 = M.lattice[tostring(scr:id())]
+        if f and L2 and math.abs(f - L2.floor) > 3 then
+          L2 = probeLattice(scr, w)
+          if L2 then w:setFrame({ x = gm.x, y = gm.top, w = gm.w, h = L2.floor }, 0) end
+        end
+        -- the shield is a canvas of ours, not part of the app: hiding the app
+        -- does not hide it, so it leaves with the drop.  If a foreign window
+        -- keeps the app visible (parked sliver), the cover has to stay.
+        if hideAppIfOurs(w:application(), w) then hideShield() else syncShield(w) end
+        thawNow("hide done")
       end)
-    end
-  end, "hide")
+      local pw = M.prevWindow
+      M.prevWindow = nil
+      if pw then
+        pcall(function()
+          if pw:isVisible() then pw:focus() else pw:application():activate() end
+        end)
+      end
+    end, "hide")
+  end)
 end
 
 function M.toggle()
@@ -698,6 +1441,9 @@ local function watchdog()
   -- adds a visible delay before the first frame.
   M.screenHint = screenFor()
   M.hintAt = hs.timer.secondsSinceEpoch()
+  -- release an over-age freeze first: a stuck STOP must never outlive the
+  -- glide that placed it, however the module got interrupted
+  if M.fgz then thawStale() end
   if M.state ~= "hidden" then return end
   local w = findWindow()
   if not w then
@@ -706,7 +1452,26 @@ local function watchdog()
     M.spawn()
     return
   end
-  hideAppIfOurs(w:application(), w)
+  if M.cfg.driver == "kitty" then
+    -- The park is the app-hide plus a sliver-height frame: hold the floor
+    -- here so an interrupted glide cannot leave the window half-open
+    -- (invisible either way -- the app is hidden -- but the next reveal
+    -- starts from a known place).  The Ink front-end re-lays-out for any
+    -- size, so the shrink is safe (see M.show).
+    if hideAppIfOurs(w:application(), w) then hideShield() else syncShield(w) end
+    local floor = math.max(1, math.floor((M.cfg.collapsedHeight or 24) + 0.5))
+    local f = w:frame()
+    local h = (f and type(f.h) == "number" and f.h) or nil
+    if (not h) or h < minPlausibleH() or math.abs(h - floor) > 2 then
+      local scr = M.screen or M.screenHint
+      local gm = scr and geom(scr) or nil
+      w:setFrame({ x = (gm and gm.x) or 0, y = (gm and gm.top) or 30,
+                   w = (gm and gm.w) or 1920, h = floor }, 0)
+    end
+    resolveFg()
+    return
+  end
+  if hideAppIfOurs(w:application(), w) then hideShield() else syncShield(w) end
   local scr = M.screen or M.screenHint
   local gm = geom(scr)
   local L = gm.lat
@@ -720,10 +1485,12 @@ local function watchdog()
   local want = { x = gm.x, y = gm.top, w = gm.w, h = floor }
   local f = w:frame()
   local h = (f and type(f.h) == "number" and f.h) or nil
-  local bad = (not f) or (not h) or h < MIN_PLAUSIBLE_H
+  local bad = (not f) or (not h) or h < minPlausibleH()
   if bad or math.abs(f.y - want.y) > 2 or math.abs(h - want.h) > 2 or math.abs(f.x - want.x) > 2 then
     w:setFrame(want, 0)
   end
+  -- keep the foreground pid cache warm off the gesture path
+  resolveFg()
 end
 
 -- ------------------------------------------------------------------ input ---
@@ -825,6 +1592,24 @@ if M.cfg.autoHideOnBlur then
   M.wf = wf -- retained: an unreferenced filter stops delivering events
 end
 
+-- the chrome shield follows focus: on while the drop's own window is focused,
+-- off the moment anything else is (see the v4.5 architecture note -- an
+-- always-on strip would float over whatever window is at the top of the
+-- screen the moment the user clicks away from an open panel)
+do
+  local wfs = hs.window.filter.new(false):setAppFilter(M.cfg.app, {})
+  wfs:subscribe({ hs.window.filter.windowFocused, hs.window.filter.windowUnfocused },
+    function() syncSoon() end)
+  M.wfShield = wfs -- retained, same reason
+  -- and once per app activation: a windowFocused/Unfocused pair does not
+  -- always fire (activating an app with no windows changes no window's focus)
+  local aw = hs.application.watcher.new(function(_, event)
+    if event == hs.application.watcher.activated then syncSoon() end
+  end)
+  aw:start()
+  M.awShield = aw
+end
+
 M.hotkey = hs.hotkey.bind({ "cmd", "alt" }, "`", function() M.toggle() end)
 hs.autoLaunch(true)
 every(5, watchdog)
@@ -834,6 +1619,34 @@ after(1.0, function()
   if not findWindow() then M.spawn() end
 end)
 
+-- release any freeze a previous reload (or a crash) left behind, then cache
+-- the drop's tty + foreground pid while things are idle
+after(1.5, function()
+  local old = hs.settings.get(FREEZE_KEY)
+  if type(old) == "table" and old.pid then kill_async("-CONT", old.pid) end
+  pcall(function() hs.settings.set(FREEZE_KEY, nil) end)
+  resolveFg()
+end)
+
+-- the Terminal profile is what gives the drop its frosted look; a missing
+-- profile is not an error (the window keeps Terminal's default), but it earns
+-- one trace line so the reason is obvious
+after(2.0, function()
+  local prof = M.cfg.profile
+  if not (prof and prof ~= "") then return end
+  local esc = function(s) return (tostring(s):gsub("\\", "\\\\"):gsub('"', '\\"')) end
+  local script = string.format(
+    "osascript -e 'tell application \"%s\" to return (count of (settings sets whose name = \"%s\"))'",
+    esc(M.cfg.app), esc(prof))
+  local t = hs.task.new("/bin/sh", function(code, out)
+    if tostring(out or ""):match("^%s*0%s*$") then
+      trace("Terminal profile \"%s\" is not installed; the drop keeps the default look", prof)
+    end
+  end, { "-c", script })
+  pcall(function() t:start() end)
+  keep[t] = true
+end)
+
 -- ------------------------------------------------------------------ debug ---
 function M.debug()
   local w = findWindow()
@@ -841,15 +1654,22 @@ function M.debug()
   local scr = M.screen or M.screenHint
   local L = scr and M.lattice[tostring(scr:id())]
   return string.format(
-    "state=%s visible=%s app=%s screen=%s lattice=%s collapsed=%s h=%s wpressed=%s used=%s tap=%s",
+    "driver=%s state=%s visible=%s app=%s profile=%s screen=%s lattice=%s collapsed=%s h=%s shield=%s bar=%s wpressed=%s used=%s tap=%s fg=%s safe=%s frozen=%s",
+    M.cfg.driver or "?",
     M.state,
     tostring(w and w:isVisible()),
     M.cfg.app,
+    M.cfg.profile or "-",
     scr and (tostring(scr:id()) .. "/" .. tostring(scr:name())) or "-",
     L and string.format("floor=%d step=%d", L.floor, L.step) or "-",
     tostring(M.collapsedActual),
     h and string.format("%d", h) or "unreadable",
-    tostring(held), tostring(used), tostring(tap:isEnabled()))
+    (shield and (shield:isShowing() and "shown" or "off")) or "-",
+    string.format("%s/%s", tostring(M.titlebarH), tostring(M.darkUI)),
+    tostring(held), tostring(used), tostring(tap:isEnabled()),
+    fgCache and tostring(fgCache.pid) or "-",
+    fgCache and tostring(fgCache.safe) or "-",
+    M.fgz and tostring(M.fgz.pid) or "-")
 end
 
 -- hold ` + scroll down, then hold ` + scroll up, using synthetic events.
