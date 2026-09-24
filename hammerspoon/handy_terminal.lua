@@ -48,17 +48,24 @@ M.cfg = {
   heightFraction = 0.45,  -- open height as a fraction of the usable screen height
   minHeight    = 280,     -- px, floor for the open height
   maxHeight    = 560,     -- px, ceiling for the open height (0 = no ceiling)
-  parkGap      = 40,      -- px of extra off-screen travel; must clear the menu
-                          -- bar, or the parked window shows through it
+  collapsedHeight = 24,   -- px, height when "away": a thin sliver at the very
+                          -- top of the usable area.  The window is never parked
+                          -- above the screen: macOS pins a visible window's top
+                          -- edge to the usable area and does not *display* it
+                          -- above that, so an off-screen "slide" animates in the
+                          -- accessibility frame while the screen shows nothing
+                          -- (measured: 124 frames of motion, screen frozen).
+                          -- All motion therefore happens in legal geometry: the
+                          -- top edge stays put and the height animates.
 
   -- motion
-  slide        = 0.35,    -- seconds for the slide in / out
+  slide        = 0.50,    -- seconds for the slide in / out
   stepInterval = 0.016,   -- seconds between position writes (16ms = 60fps).
                           -- 8ms/125fps is nicer on an idle machine, but the
                           -- frames get serviced late whenever the machine is
                           -- busy (measured 3x late on a loaded system), so 60fps
                           -- with time-based interpolation degrades gracefully.
-  maxStep      = 0.10,    -- never advance more than this fraction of the slide
+  maxStep      = 0.08,    -- never advance more than this fraction of the slide
                           -- in one frame.  A late timer callback then makes the
                           -- slide slower instead of collapsing it into a single
                           -- jump (which looks like "it doesn't slide, it just
@@ -120,12 +127,12 @@ end
 local function geom(scr)
   scr = scr or screenFor()
   local full, usable = scr:fullFrame(), scr:frame()
-  local h = math.floor(usable.h * M.cfg.heightFraction)
-  h = math.max(h, M.cfg.minHeight)
-  if M.cfg.maxHeight and M.cfg.maxHeight > 0 then h = math.min(h, M.cfg.maxHeight) end
+  local openH = math.floor(usable.h * M.cfg.heightFraction)
+  openH = math.max(openH, M.cfg.minHeight)
+  if M.cfg.maxHeight and M.cfg.maxHeight > 0 then openH = math.min(openH, M.cfg.maxHeight) end
   local top = usable.y
-  local park = top - h - M.cfg.parkGap
-  return { x = full.x, w = full.w, h = h, top = top, park = park }
+  return { x = full.x, w = full.w, top = top, openH = openH,
+           collapsedH = math.max(1, M.cfg.collapsedHeight or 3) }
 end
 
 -- ------------------------------------------------------------ the terminal --
@@ -170,8 +177,8 @@ local function watchForNewWindow(pid, tries)
     cache = found
     trace("drop terminal is up; parking it off screen")
     local g = geom(M.screen or M.screenHint or screenFor())
+    found:setFrame({ x = g.x, y = g.top, w = g.w, h = g.collapsedH })
     found:application():hide()
-    found:setFrame({ x = g.x, y = g.park, w = g.w, h = g.h })
     M.state = "hidden"
   elseif tries > 200 and spawnTimer then
     -- 200 * 0.05s = 10s
@@ -203,7 +210,7 @@ function M.spawn()
     "-o tab_bar_style=hidden -o confirm_os_window_close=0 -o remember_window_size=no " ..
     "-o initial_window_width=%d -o initial_window_height=%d -T %q %s " ..
     ">/dev/null 2>&1 & echo $!",
-    M.cfg.kitty, g.w, g.h, M.cfg.title, shell)
+    M.cfg.kitty, g.w, g.collapsedH, M.cfg.title, shell)
   trace("spawning drop terminal")
   local out = hs.execute(script) or ""
   local pid = tonumber(out:match("%d+"))
@@ -231,12 +238,16 @@ end
 -- -------------------------------------------------------------- the glide --
 local smooth = function(t) return t * t * (3 - 2 * t) end
 
--- Slide the window from y0 to y1 over `dur` seconds, writing the full frame
--- every stepInterval.  Constant height => no terminal relayout, no repaint.
+-- Slide the window open/closed by animating its HEIGHT, with the top edge pinned
+-- to the top of the usable area.  That geometry is always legal, and legality is
+-- the whole ballgame: macOS pins a visible window's top edge to the usable area
+-- and simply does not display it above that, so a translation slide above the
+-- screen animates in the accessibility frame while the screen shows nothing.
 -- onTick(r) is called with the 0..1 progress; onDone() at the end.
-local function glide(w, g, y0, y1, dur, onTick, onDone)
+local function glide(w, g, h0, h1, dur, onTick, onDone)
   local t0 = hs.timer.secondsSinceEpoch()
   local last, r = t0, 0
+  local ticks, firstDelay, seen, distinct = 0, nil, {}, 0
   local tm
   tm = hs.timer.new(M.cfg.stepInterval, function()
     local now = hs.timer.secondsSinceEpoch()
@@ -249,13 +260,21 @@ local function glide(w, g, y0, y1, dur, onTick, onDone)
     r = math.min(1, r + math.min(M.cfg.maxStep or 0.10, (now - last) / dur))
     last = now
     if e > dur * 2.0 then r = 1 end  -- cannot deliver frames at all: finish
-    local y = math.floor(y0 + (y1 - y0) * smooth(r) + 0.5)
-    -- setFrame (AXFrame) is the write path macOS honours for off-screen
-    -- positions; setTopLeft is silently dropped for them.
-    w:setFrame({ x = g.x, y = y, w = g.w, h = g.h })
-    if onTick then onTick(r) end
+    local h = math.floor(h0 + (h1 - h0) * smooth(r) + 0.5)
+    ticks = ticks + 1
+    if not firstDelay then firstDelay = now - t0 end
+    if not seen[h] then seen[h] = true distinct = distinct + 1 end
+    w:setFrame({ x = g.x, y = g.top, w = g.w, h = h })
+    if onTick then onTick(r, h) end
     if r >= 1 then
       tm:stop()
+      -- How the animation actually ran, for support: frame count, distinct
+      -- positions, when the first frame landed, and the gesture -> start delay.
+      local lat = M.gestureAt and (t0 - M.gestureAt) * 1000 or nil
+      M.gstats = string.format("h %d -> %d: %d frames in %.2fs, %d distinct h, first frame +%.0fms%s",
+        h0, h1, ticks, now - t0, distinct, (firstDelay or 0) * 1000,
+        lat and string.format(", gesture->start %.0fms", lat) or "")
+      hs.settings.set("handy_terminal_last_glide", M.gstats)
       if onDone then onDone() end
     end
   end)
@@ -290,16 +309,15 @@ function M.show()
   -- remember where focus was, so we can hand it back on retract
   local focused = hs.window.focusedWindow()
   if focused and not isOurs(focused) then M.prevWindow = focused end
-  trace("show: glide %d -> %d", g.park, g.top)
-  w:setFrame({ x = g.x, y = g.park, w = g.w, h = g.h })
+  trace("show: h %d -> %d", g.collapsedH, g.openH)
+  -- The window already sits in its legal collapsed state (a sliver at the top),
+  -- so there is nothing to park: make sure it is visible and in front, then
+  -- animate the height open.
+  w:setFrame({ x = g.x, y = g.top, w = g.w, h = g.collapsedH })
   w:application():unhide()
-  w:setFrame({ x = g.x, y = g.park, w = g.w, h = g.h })
-  -- Raise and focus *before* the slide: the drop has to be in front of whatever
-  -- is on screen while it travels, or it slides in behind the frontmost window
-  -- and looks chopped up.
   w:raise()
   w:focus()
-  glide(w, g, g.park, g.top, M.cfg.slide, nil, function()
+  glide(w, g, g.collapsedH, g.openH, M.cfg.slide, nil, function()
     M.state = "shown"
     if w and w:isVisible() then w:focus() end
     trace("shown")
@@ -315,33 +333,27 @@ function M.hide()
   -- off-screen and w:screen() would report a different display
   local g = geom(M.screen or M.screenHint or screenFor())
   M.state = "hiding"
-  trace("hide: glide %d -> %d", g.top, g.park)
-  -- Hide the app only once the window is completely off the physical screen
-  -- (y + h <= 0, i.e. the bottom edge above row 0).  Hiding any earlier pops
-  -- the still-visible part out of existence; hiding later is pointless.
-  local travel = math.max(1, g.top - g.park)
-  local hid = false
-  glide(w, g, g.top, g.park, M.cfg.slide,
-    function(r)
-      local y = math.floor(g.top - travel * smooth(r) + 0.5)
-      if not hid and y + g.h <= 0 then
-        hid = true
-        w:application():hide()
-      end
-    end,
-    function()
-      M.state = "hidden"
-      if w and not hid then w:application():hide() end
-      w:setFrame({ x = g.x, y = g.park, w = g.w, h = g.h })
-      local pw = M.prevWindow
-      M.prevWindow = nil
-      if pw then
-        pcall(function()
-          if pw:isVisible() then pw:focus() else pw:application():activate() end
-        end)
-      end
-      trace("hidden")
-    end)
+  local h0 = (w:frame().h or g.openH)
+  if h0 < g.collapsedH then h0 = g.collapsedH end
+  trace("hide: h %d -> %d", h0, g.collapsedH)
+  glide(w, g, h0, g.collapsedH, M.cfg.slide, nil, function()
+    M.state = "hidden"
+    w:setFrame({ x = g.x, y = g.top, w = g.w, h = g.collapsedH })
+    -- Only now hide the app: while the window was moving it had to stay visible
+    -- (the compositor is the thing doing the animating), and by the time we get
+    -- here it is a 24px sliver, so the vanish is invisible.  Hiding it also
+    -- means "away" really is gone, and since the window is never above the
+    -- usable top there is no on-screen constraint to fight on the way back.
+    w:application():hide()
+    local pw = M.prevWindow
+    M.prevWindow = nil
+    if pw then
+      pcall(function()
+        if pw:isVisible() then pw:focus() else pw:application():activate() end
+      end)
+    end
+    trace("hidden")
+  end)
 end
 
 function M.toggle()
@@ -364,12 +376,10 @@ local function watchdog()
   end
   local app = w:application()
   if app and not app:isHidden() then app:hide() end
-  -- never derive geometry from the window itself: parked off-screen, w:screen()
-  -- reports a different display and the window would teleport on retract
   local g = geom(M.screen or M.screenHint or screenFor())
   local f = w:frame()
-  if math.abs(f.y - g.park) > 2 or math.abs(f.h - g.h) > 2 or math.abs(f.x - g.x) > 2 then
-    w:setFrame({ x = g.x, y = g.park, w = g.w, h = g.h })
+  if math.abs(f.y - g.top) > 2 or math.abs(f.h - g.collapsedH) > 2 or math.abs(f.x - g.x) > 2 then
+    w:setFrame({ x = g.x, y = g.top, w = g.w, h = g.collapsedH })
   end
 end
 
@@ -433,7 +443,12 @@ local tap = hs.eventtap.new({ D.keyDown, D.keyUp, D.scrollWheel, D.tapDisabledBy
     if M.cfg.flip then down = not down end
     lastAction = now
     M.lastScroll = { pd = pd, ld = ld, down = down }
-    if down then M.show() else M.hide() end
+    M.gestureAt = now
+    -- Run the work outside the tap callback.  The callback must return fast, and
+    -- the glide's frames are serviced by the main run loop - which cannot run
+    -- while we are still inside a tap callback, with a stream of scroll events
+    -- queued up behind us.
+    hs.timer.doAfter(0, down and M.show or M.hide)
     return true -- swallow the scroll so the app underneath does not move
   end
   return false
