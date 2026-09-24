@@ -1,5 +1,6 @@
 #!/bin/sh
-# HandyTerminal installer -- Hammerspoon + kitty drop-down terminal for macOS.
+# HandyTerminal installer -- Hammerspoon + a Terminal.app drop-down terminal
+# for macOS.
 set -e
 
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -22,11 +23,10 @@ else
   echo "==> Hammerspoon already installed"
 fi
 
-# 2. kitty -------------------------------------------------------------------
-if [ ! -d "/Applications/kitty.app" ]; then
-  echo "!!  kitty is not in /Applications -- install it first:"
-  echo "      brew install --cask kitty        (or https://sw.kovidgoyal.net/kitty/)"
-fi
+# 2. the terminal app --------------------------------------------------------
+# The drop lives in Terminal.app, which ships with macOS -- nothing to install.
+# (Or point `app` in the config at another terminal you do not otherwise use.)
+echo "==> using Terminal.app (built into macOS)"
 
 # 3. the module --------------------------------------------------------------
 mkdir -p "$HS_DIR"
@@ -51,7 +51,10 @@ fi
 open -a Hammerspoon 2>/dev/null || true
 
 echo
-echo "==> done. Two things to check:"
+echo "==> done. Three things to check:"
 echo "    1) Hammerspoon needs Accessibility permission:"
 echo "       System Settings > Privacy & Security > Accessibility"
-echo "    2) hold \` and scroll down."
+echo "    2) the first time the drop opens, macOS will ask"
+echo "       \"Hammerspoon\" wants to control \"Terminal\" -- click Allow"
+echo "       (or grant it beforehand under Privacy & Security > Automation)."
+echo "    3) hold \` and scroll down."

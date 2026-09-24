@@ -7,11 +7,10 @@ A drop-down terminal for macOS that slides down from the top edge of the screen.
 - tap `` ` `` alone → types a normal backtick (the gesture never steals your tilde)
 - `cmd+alt+`` ` `` → same thing without a trackpad
 
-It is a plain [kitty](https://sw.kovidgoyal.net/kitty/) window running an
-interactive shell, so whatever you load in it (an agent, an editor, a long
-build) stays alive while the terminal is collapsed to a sliver at the top. Pull it down, use
-it, send it back up — it will be waiting exactly as you left it. On a fresh boot
-you get a blank shell.
+The panel is a plain Terminal.app window running your command — a shell, or
+something on top of it (the config here starts the Hermes agent). Whatever you
+load stays alive while the panel is collapsed to a sliver at the top: pull it
+down, use it, send it back up, and it is waiting exactly as you left it.
 
 ## Install
 
@@ -21,14 +20,28 @@ cd HandyTerminal
 ./install.sh
 ```
 
-Needs macOS, [Hammerspoon](https://www.hammerspoon.org/) (the installer fetches
-it if it is missing) and [kitty](https://sw.kovidgoyal.net/kitty/) in
-`/Applications` (`brew install --cask kitty`, or the release dmg).
+Needs macOS and [Hammerspoon](https://www.hammerspoon.org/) (the installer
+fetches it if it is missing). No other terminal emulator is required —
+Terminal.app ships with macOS.
 
-The installer copies `hammerspoon/handy_terminal.lua` into `~/.hammerspoon/`,
-adds the `require` line to an existing `init.lua` (keeping a backup), and
-launches Hammerspoon. Grant Hammerspoon **Accessibility** permission when macOS
-asks — without it, it cannot watch the scroll wheel or move the window.
+On first run macOS asks two things, and the panel will not appear until both
+are allowed:
+
+1. **Accessibility** (System Settings → Privacy & Security → Accessibility) —
+   without it Hammerspoon cannot watch the scroll wheel or move the window.
+2. **Automation**: *"Hammerspoon" wants to control "Terminal"* — this is what
+   lets the module open and drive the drop's window. Click **Allow**; it can
+   also be granted ahead of time under Privacy & Security → Automation.
+
+## Why the drop owns its own terminal app
+
+Making the panel "gone" works by hiding its whole application, so the drop has
+to own the app it lives in. Sharing the terminal you actually work in is what
+breaks: a New Window opened from inside the drop lands in the drop's instance,
+parking the panel sweeps it away too, and closing it leaves the panel showing a
+blank surface. Point `app` at a terminal you do not otherwise use — Terminal.app
+is the natural pick on a machine whose daily terminal is kitty — and the feature
+can never touch the windows you work in.
 
 ## Configuration
 
@@ -36,22 +49,24 @@ Create `~/.hammerspoon/handy_terminal_config.lua`:
 
 ```lua
 return {
-  command = "",            -- "" = plain interactive shell (default)
-  -- command = "hermes",   -- or start something on top of the shell
-  slide = 0.5,             -- slide duration in seconds
+  app     = "Terminal",    -- the app the drop lives in
+  command = "hermes",      -- what to run inside ("" = plain interactive shell)
+  slide   = 0.5,           -- slide duration in seconds
   heightFraction = 0.45,   -- open height, fraction of the usable screen height
-  screen = "focused",      -- "focused" | "mouse" | "primary"
-  flip = false,            -- swap the scroll direction if it feels wrong
+  screen  = "focused",     -- "focused" | "mouse" | "primary"
+  flip    = false,         -- swap the scroll direction if it feels wrong
   autoHideOnBlur = false,  -- slide away when you click into another app
 }
 ```
 
-`command` is a shell fragment run by `/bin/zsh -ic` (so your `~/.zshrc` `PATH`
-applies) and is followed by `exec /bin/zsh -i`, so when the agent exits you land
-back in the same shell. Every key is optional; the full list with comments is
-the `M.cfg` table at the top of `hammerspoon/handy_terminal.lua`. Reload
-Hammerspoon after editing (menu-bar icon → *Reload Config* — the terminal
-session survives the reload).
+`command` runs in the window's own shell (Terminal opens your login shell, so
+your `~/.zshrc` PATH applies); when the command exits you are left at a shell
+prompt in the same window. (Don't wrap it as `zsh -lic '…'` — that sources your
+rc twice and prints duplicate startup output.) Every key is optional; the full
+list with comments is the `M.cfg` table at the top of
+`hammerspoon/handy_terminal.lua`. Reload Hammerspoon after editing (menu-bar
+icon → *Reload Config* — the terminal session survives the reload; the module
+re-adopts the existing window).
 
 ## How the slide works
 
@@ -75,11 +90,11 @@ So all motion happens in geometry macOS is happy to display:
 1. **The top edge never moves.** The window's top is pinned just below the menu
    bar for its whole life. Nothing about that geometry can be constrained, so
    nothing fights the animation.
-2. **The height animates.** Collapsed, the window is a 24 px sliver at the top
-   (kitty's smallest window); a slide is a reveal down to `heightFraction` of
-   the usable height. A terminal anchors its content to the bottom of the grid,
-   so the shell output travels down with the window's bottom edge while newer
-   scrollback is revealed above it — it reads as a slide, not a resize.
+2. **The height animates.** Collapsed, the window is a thin sliver at the top; a
+   slide is a reveal down to `heightFraction` of the usable height. Every app
+   clamps its own smallest window — kitty refuses to go below 24 px, Terminal
+   bottoms out around 124 px — so after the first park the module measures what
+   the app actually accepted and uses that as the collapsed height from then on.
 3. **Frames on wall-clock time, capped.** One frame per `stepInterval` (16 ms),
    each advancing by the time that actually elapsed but never more than
    `maxStep` (8 %) of the slide. On a loaded machine the timer callbacks land
@@ -87,19 +102,23 @@ So all motion happens in geometry macOS is happy to display:
    slower slide instead of a single jump.
 4. **The app is hidden only once it is a sliver.** During a retract the window
    stays visible (the compositor is the thing animating it) and goes away at the
-   end, where a 24 px state is invisible anyway; on the way back in it is
-   already legal before anything is shown, so the unhide has nothing to
-   constrain. The window is also raised and focused *before* the reveal, or it
-   comes down behind whatever you are looking at.
+   end, where a sliver is invisible anyway; on the way back in it is already
+   legal before anything is shown, so the unhide has nothing to constrain. The
+   window is also raised and focused *before* the reveal, or it comes down behind
+   whatever you are looking at.
+
+The drop is **born at full height and hidden immediately**, and the command gets
+a few seconds to settle before the window is parked to its sliver. Spawned as a
+one-row sliver instead, a TUI's cold start scrolls away and the first reveal
+shows an empty panel — and a TUI that starts mid-shrink can die outright. The
+ready-made window is also how the module survives its own reloads: the session
+is not spawned by the config, so restarting Hammerspoon does not kill it, and
+the module just re-adopts the window it finds.
 
 Two related details: `hs.window.animationDuration` does **not** animate
 `setFrame()` (a single set is instant — the frames have to be written by hand);
-and the app is spawned detached, so a Hammerspoon config reload (or quitting
-Hammerspoon) does not kill your session.
-
-The shell inside is started as `/bin/zsh -i`. Run your shell rc exactly once:
-wrapping it as `zsh -lic 'exec zsh -il'` sources `~/.zshrc` twice and prints
-duplicate startup output (fastfetch twice, and so on).
+and the spawn runs backgrounded, so a first-run consent prompt can never freeze
+Hammerspoon's main thread while it waits for an answer.
 
 ## Files
 
@@ -113,6 +132,16 @@ duplicate startup output (fastfetch twice, and so on).
   permission: System Settings → Privacy & Security → Accessibility. The module
   re-arms its event tap every 5 s, but a permission prompt that was never
   answered can leave it dead — reload Hammerspoon and answer the prompt.
+- **The panel never appears, and nothing reports an error.** A Terminal
+  instance that is *running but has no windows* can silently swallow new-window
+  requests. Quit Terminal (⌘Q) and reload Hammerspoon — the module launches it
+  again.
+- **The command never shows up in the panel.** An unanswered *Automation*
+  prompt ("Hammerspoon wants to control Terminal") holds Apple Event replies
+  while the request itself may already have executed — `do script` can create
+  the window without ever returning, so the title never gets set. Answer the
+  prompt if one is on screen; the module identifies its window even without a
+  title, and its spawn never blocks Hammerspoon while a prompt is up.
 - **Live state:**
 
   ```sh
@@ -122,8 +151,6 @@ duplicate startup output (fastfetch twice, and so on).
 
   gives you `state=hidden|showing|shown|hiding`, the window frame and whether
   the event tap is alive.
-- **Duplicate terminal / startup output twice** → your `command` sources the
-  shell rc twice; see the note above.
 - **The slide stutters.** Check the machine before blaming the code:
 
   ```sh

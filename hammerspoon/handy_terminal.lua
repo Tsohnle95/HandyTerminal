@@ -1,18 +1,22 @@
 -- handy_terminal.lua -- a drop-down terminal that slides down from the top edge
--- of the screen, for macOS (Hammerspoon + kitty).
+-- of the screen, for macOS (Hammerspoon).  The panel runs the Hermes CLI in a
+-- plain Terminal.app window.
 --
---   hold ` + scroll down  -> the terminal slides down into view, focused
+--   hold ` + scroll down  -> the panel slides down into view, focused
 --   hold ` + scroll up    -> it slides back up out of view
 --   tap ` alone           -> types a normal backtick
 --   cmd+alt+`             -> same as the scroll gesture (fallback toggle)
 --
--- It is a plain kitty window running an interactive shell, so you can load
--- whatever you like in it (run hermes, vim, htop...).  The session stays alive
--- while the terminal is parked off-screen.
---
--- Configuration: edit M.cfg below, or create
--- ~/.hammerspoon/handy_terminal_config.lua returning a table of overrides, e.g.
---     return { command = "hermes", slide = 0.4 }
+-- Why Terminal.app and not kitty: making the panel "gone" works by hiding its
+-- whole application, so the panel has to own its app.  With kitty the panel
+-- shared the terminal app the user works in: a "New Window" opened from inside
+-- the drop landed in the drop's kitty instance, so parking the panel swept the
+-- new window away with it, and closing it left the panel showing a blank
+-- surface.  Terminal.app is otherwise unused here, so the drop can own it
+-- without ever touching the user's kitty windows.  (Point `app` at another
+-- terminal in the config if that changes; the module only ever manipulates the
+-- window whose title matches `title` -- or, when the app has exactly one
+-- window, that window, as a fallback for when a title cannot be read yet.)
 --
 -- How the slide works (this is the interesting part; macOS fights you):
 --   * macOS never *displays* a visible window above the top of the usable
@@ -21,47 +25,49 @@
 --     screen shows nothing (measured: 124 frames of motion, 0px of visible
 --     movement) -- so a translation "slide" just appears.
 --   * All motion therefore happens in legal geometry: the top edge stays
---     pinned just below the menu bar and the HEIGHT animates from a 24px
---     sliver (kitty refuses to render below 24px) to the open height.
+--     pinned just below the menu bar and the HEIGHT animates from the
+--     collapsed sliver to the open height.
 --   * The frames come from a 60fps timer advancing by wall-clock time, capped
 --     at maxStep per frame, so a loaded machine slows the slide instead of
 --     collapsing it into one jump.  The app is hidden only after a retract has
 --     finished: "away" is then really gone, and the way back starts from a
 --     legal on-screen sliver with nothing to fight.
---   * The drop is born at full height and hidden immediately, so the shell's
---     startup output lands in a full-height grid; it is parked to the sliver
---     once it has settled.  (Spawned at one row tall, the startup output
---     scrolls away and the first reveal shows an empty panel.)
+--   * Every app clamps its own smallest window (kitty refused below 24px;
+--     Terminal sits higher).  After the first park the module measures what the
+--     app actually accepted and uses that as the collapsed height from then on.
+--   * The drop is born at full height and hidden immediately, so the command
+--     (your shell startup, then the agent) starts in a full-height grid; it is
+--     parked to the sliver only once it has settled.  Spawned one row tall,
+--     the startup output scrolls away and the first reveal shows an empty panel
+--     with a lone prompt line.
+--
+-- Configuration: edit M.cfg below, or create
+-- ~/.hammerspoon/handy_terminal_config.lua returning a table of overrides, e.g.
+--     return { command = "hermes --continue", slide = 0.4 }
 
 local M = {}
 
 -- ------------------------------------------------------------------ config --
 M.cfg = {
-  -- Kitty binary and what to run inside the drop terminal.  "" (the default)
-  -- gives a plain interactive shell -- a blank terminal on boot that you load
-  -- anything into.  Set a shell fragment to start something on top of it:
-  --   command = "hermes"      -- the agent, ready to chat
-  -- The fragment runs via /bin/zsh -ic (so your ~/.zshrc PATH applies) and is
-  -- followed by "exec /bin/zsh -i", so the terminal stays alive when it exits.
-  -- NOTE: never wrap this as `zsh -lic 'exec zsh -il'` -- that sources ~/.zshrc
-  -- twice and shows duplicate startup output.
-  kitty   = "/Applications/kitty.app/Contents/MacOS/kitty",
-  command = "",
+  -- The app the drop lives in and what to run inside it.  "" gives a plain
+  -- interactive shell.  The command runs in the window's own shell (Terminal
+  -- opens your login shell), so the PATH from ~/.zshrc applies, and when the
+  -- command exits you are left at a shell prompt in the same window.
+  app     = "Terminal",
+  command = "hermes",
 
   -- window
   title        = "HandyTerminal",
   heightFraction = 0.45,  -- open height as a fraction of the usable screen height
   minHeight    = 280,     -- px, floor for the open height
   maxHeight    = 560,     -- px, ceiling for the open height (0 = no ceiling)
-  collapsedHeight = 24,   -- px, height when "away": a thin sliver at the very
-                          -- top of the usable area.  The window is never parked
-                          -- above the screen: macOS pins a visible window's top
-                          -- edge to the usable area and does not *display* it
-                          -- above that, so an off-screen "slide" animates in the
-                          -- accessibility frame while the screen shows nothing
-                          -- (measured: 124 frames of motion, screen frozen).
-                          -- All motion therefore happens in legal geometry: the
-                          -- top edge stays put and the height animates.
+  collapsedHeight = 24,   -- px, starting guess for the height when "away".
+                          -- The real floor is measured after the first park
+                          -- (apps clamp their windows) and used from then on.
+                          -- The window is never parked above the screen:
+                          -- macOS does not display a visible window above the
+                          -- usable area, so all motion is this height reveal
+                          -- with the top edge pinned below the menu bar.
 
   -- motion
   slide        = 0.50,    -- seconds for the slide in / out
@@ -82,14 +88,6 @@ M.cfg = {
   scrollThreshold = 1,    -- minimum scroll delta to count as a gesture
   cooldown     = 0.30,    -- seconds; ignore further scrolls during a hold
   flip         = false,   -- true if down/up feel inverted on your setup
-
-  -- appearance
-  opacity      = 0.90,    -- background opacity of the drop terminal.  The
-                          -- drop inherits kitty.conf, whose glassy 0.6 can
-                          -- leave the panel almost invisible over a dark
-                          -- wallpaper (measured on a night-sky desktop: the
-                          -- panel could not be told apart from the sky).
-                          -- 1 = solid, lower = more see-through.
 
   -- which screen the drop lives on: "focused" (the screen of the window you are
   -- working in), "mouse" (the screen under the pointer), "primary" (menu bar)
@@ -115,8 +113,8 @@ local function trace(fmt, ...)
 end
 M.trace = {}
 
-local PID_KEY = "handy_terminal_pid"
 local MQ = 0x48414E4459 -- "HANDY" marker for our own synthetic key events
+local SPAWN_KEY = "handy_terminal_last_spawn"
 
 -- --------------------------------------------------------------- screen math --
 local isOurs -- forward declaration (assigned below)
@@ -145,14 +143,23 @@ local function geom(scr)
   if M.cfg.maxHeight and M.cfg.maxHeight > 0 then openH = math.min(openH, M.cfg.maxHeight) end
   local top = usable.y
   return { x = full.x, w = full.w, top = top, openH = openH,
-           collapsedH = math.max(1, M.cfg.collapsedHeight or 3) }
+           collapsedH = M.collapsedActual or math.max(1, M.cfg.collapsedHeight or 3) }
 end
 
 -- ------------------------------------------------------------ the terminal --
 function isOurs(w)
-  local pid = hs.settings.get(PID_KEY)
-  local a = w and w:application()
-  return (a and pid and a:pid() == pid) and true or false
+  if not w then return false end
+  local a = w:application()
+  if not a or a:name() ~= M.cfg.app then return false end
+  local ok, t = pcall(function() return w:title() end)
+  if ok and type(t) == "string" and t:find(M.cfg.title, 1, true) ~= nil then return true end
+  -- Fallback: the drop owns this app, so when the app has exactly one window
+  -- that window is ours even if the title never arrived -- a first-run consent
+  -- prompt can hold an Apple Event's reply hostage for a long time while the
+  -- window it created already exists on screen.
+  local wins
+  local ok2 = pcall(function() wins = a:allWindows() end)
+  return (ok2 and wins and #wins == 1) and true or false
 end
 
 local cache
@@ -161,42 +168,65 @@ local function findWindow()
   -- hundreds of ms on a busy machine) and this runs inside show()/hide()/the
   -- watchdog, i.e. exactly when the slide must start.  Cache the window object;
   -- a closed or replaced window is caught by the cheap check below.
-  local pid = hs.settings.get(PID_KEY)
-  if not pid then cache = nil return nil end
   if cache then
-    local ok, alive = pcall(function()
-      local a = cache:application()
-      return a and a:pid() == pid and cache:frame() ~= nil
-    end)
+    local ok, alive = pcall(function() return cache:frame() ~= nil and isOurs(cache) end)
     if ok and alive then return cache end
   end
   for _, w in ipairs(hs.window.allWindows()) do
-    local a = w:application()
-    if a and a:pid() == pid then cache = w return w end
+    if isOurs(w) then cache = w return w end
   end
   cache = nil
 end
 
+local function asEscape(s)
+  return (s:gsub("\\", "\\\\"):gsub('"', '\\"'))
+end
+
 local spawnTimer
-local function watchForNewWindow(pid, tries)
+local function watchForNewWindow(tries)
   tries = tries or 0
   local found
   for _, w in ipairs(hs.window.allWindows()) do
-    local a = w:application()
-    if a and a:pid() == pid then found = w break end
+    if isOurs(w) then found = w break end
   end
   if found then
     if spawnTimer then spawnTimer:stop() spawnTimer = nil end
     cache = found
-    -- Hide the app right away, but do NOT shrink the window yet: the shell is
-    -- still printing its startup output and it should land in a full-height
-    -- grid (see M.spawn).  The 5s watchdog shrinks and parks the window on its
-    -- next tick -- while the app is hidden, so none of the settling shows.
+    local g = geom(M.screen or M.screenHint or screenFor())
+    -- Hide the app right away (the window is invisible from here on), then
+    -- give the window its full size so the command starts in a full-height
+    -- grid.  Park to the sliver only after it has settled: spawned one row
+    -- tall, the startup output scrolls away and the reveal shows nothing.
     found:application():hide()
-    trace("drop terminal is up; hiding it while the shell settles")
+    found:setFrame({ x = g.x, y = g.top, w = g.w, h = g.openH })
+    trace("drop terminal is up; settling before parking")
+    hs.timer.doAfter(2.0, function()
+      if M.state == "hidden" then
+        found:setFrame({ x = g.x, y = g.top, w = g.w, h = g.openH })
+      end
+    end)
+    -- Park only after the command has settled: a TUI cold start takes a few
+    -- seconds and it should finish that at full size, not mid-shrink.
+    hs.timer.doAfter(6.0, function()
+      if M.state == "hidden" then
+        found:setFrame({ x = g.x, y = g.top, w = g.w, h = g.collapsedH })
+        -- The app clamps to its own minimum; read the result back a beat
+        -- later, because a frame read taken immediately after the write can
+        -- still return the value we asked for while the clamp lands after it.
+        hs.timer.doAfter(0.4, function()
+          if M.state ~= "hidden" then return end
+          local f = found:frame()
+          if f and f.h > 0 then M.collapsedActual = math.max(1, math.floor(f.h + 0.5)) end
+          found:setFrame({ x = g.x, y = g.top, w = g.w, h = M.collapsedActual or g.collapsedH })
+          found:application():hide()
+          trace("parked; collapsed height is %dpx", M.collapsedActual or -1)
+        end)
+      end
+    end)
     M.state = "hidden"
-  elseif tries > 200 and spawnTimer then
-    -- 200 * 0.05s = 10s
+  elseif tries > 1200 and spawnTimer then
+    -- 1200 * 0.05s = 60s: long enough for a first-run consent prompt to be
+    -- answered before giving up on the window
     spawnTimer:stop()
     spawnTimer = nil
     trace("drop terminal never appeared")
@@ -204,56 +234,41 @@ local function watchForNewWindow(pid, tries)
 end
 
 function M.spawn()
-  local g = geom(M.screen)
-  -- The shell command.  Run the user's shell rc exactly once (see the config
-  -- comment: `zsh -lic 'exec zsh -il'` would source it twice).
-  local shell
-  if M.cfg.command == nil or M.cfg.command == "" then
-    shell = "-e /bin/zsh -i"
-  else
-    local frag = M.cfg.command .. "; exec /bin/zsh -i"
-    frag = frag:gsub("'", "'\\''")
-    shell = "-e /bin/zsh -ic '" .. frag .. "'"
-  end
-  -- Launch detached on purpose: a process held in an hs.task object is killed
-  -- when Hammerspoon reloads its config (the task object gets collected), which
-  -- would throw the user's session away on every reload.  A plain backgrounded
-  -- child survives reloads -- and even quitting Hammerspoon -- until it is
-  -- killed or the machine reboots.
-  -- Born at FULL open size, hidden immediately (the watcher below hides it as
-  -- soon as the window exists): the shell's startup output (prompt, splash)
-  -- then lands in a full-height grid instead of scrolling through a one-row
-  -- window, so the first reveal shows a real terminal rather than an empty
-  -- panel with a lone prompt line at the top.
+  if findWindow() then return end
+  local cmd = (M.cfg.command and M.cfg.command ~= "") and M.cfg.command or "true"
+  -- AppleScript: open a Terminal window, run the command in its shell, and tag
+  -- the window with a stable custom title so the module finds it again.
   local script = string.format(
-    "cd ~; %s -o hide_window_decorations=yes -o shell_integration=no-title " ..
-    "-o tab_bar_style=hidden -o confirm_os_window_close=0 -o remember_window_size=no " ..
-    "-o background_opacity=%.2f " ..
-    "-o initial_window_width=%d -o initial_window_height=%d -T %q %s " ..
-    ">/dev/null 2>&1 & echo $!",
-    M.cfg.kitty, M.cfg.opacity, g.w, g.openH, M.cfg.title, shell)
-  trace("spawning drop terminal")
-  local out = hs.execute(script) or ""
-  local pid = tonumber(out:match("%d+"))
-  if pid then
-    hs.settings.set(PID_KEY, pid)
-    if not spawnTimer then
-      local tries = 0
-      spawnTimer = hs.timer.doEvery(0.05, function()
-        tries = tries + 1
-        watchForNewWindow(pid, tries)
-      end)
-    end
+    "osascript -e 'tell application \"%s\"' " ..
+    "-e 'set t to do script \"%s\"' " ..
+    "-e 'set custom title of t to \"%s\"' " ..
+    "-e 'set title displays custom title of t to true' " ..
+    "-e 'end tell'",
+    M.cfg.app, asEscape(cmd), asEscape(M.cfg.title))
+  trace("spawning drop terminal (%s)", M.cfg.app)
+  -- Run it backgrounded on purpose: the first time this runs, macOS may put up
+  -- its one-time "wants to control Terminal" consent prompt, and a foreground
+  -- osascript would block Hammerspoon's main thread -- freezing the slide and
+  -- even config reloads -- until the user answers it.
+  local out = hs.execute(script .. " >/dev/null 2>&1 &") or ""
+  hs.settings.set(SPAWN_KEY, os.time())
+  if not spawnTimer then
+    local tries = 0
+    spawnTimer = hs.timer.doEvery(0.05, function()
+      tries = tries + 1
+      watchForNewWindow(tries)
+    end)
   end
+  return out
 end
 
 function M.kill()
-  local pid = hs.settings.get(PID_KEY)
-  if pid then
-    trace("killing drop terminal pid %d", pid)
-    os.execute("kill " .. pid .. " 2>/dev/null")
-  end
-  hs.settings.set(PID_KEY, nil)
+  trace("closing drop terminal window")
+  hs.execute(string.format(
+    "osascript -e 'tell application \"%s\" to close (every window whose name contains \"%s\")'",
+    M.cfg.app, asEscape(M.cfg.title)))
+  cache = nil
+  M.collapsedActual = nil
 end
 
 -- -------------------------------------------------------------- the glide --
@@ -358,8 +373,8 @@ function M.hide()
   local w = findWindow()
   if not w then M.state = "hidden" return end
   stopGlide()
-  -- always use the screen we were shown on: by the time this runs the window is
-  -- off-screen and w:screen() would report a different display
+  -- always use the screen we were shown on: once the window is parked the app
+  -- is hidden and w:screen() can report a different display
   local g = geom(M.screen or M.screenHint or screenFor())
   M.state = "hiding"
   local h0 = (w:frame().h or g.openH)
@@ -368,9 +383,14 @@ function M.hide()
   glide(w, g, h0, g.collapsedH, M.cfg.slide, nil, function()
     M.state = "hidden"
     w:setFrame({ x = g.x, y = g.top, w = g.w, h = g.collapsedH })
+    -- read the clamped height back a beat later (see watchForNewWindow)
+    hs.timer.doAfter(0.4, function()
+      local f = w:frame()
+      if f and f.h > 0 then M.collapsedActual = math.max(1, math.floor(f.h + 0.5)) end
+    end)
     -- Only now hide the app: while the window was moving it had to stay visible
     -- (the compositor is the thing doing the animating), and by the time we get
-    -- here it is a 24px sliver, so the vanish is invisible.  Hiding it also
+    -- here it is a small sliver, so the vanish is invisible.  Hiding it also
     -- means "away" really is gone, and since the window is never above the
     -- usable top there is no on-screen constraint to fight on the way back.
     w:application():hide()
@@ -381,7 +401,7 @@ function M.hide()
         if pw:isVisible() then pw:focus() else pw:application():activate() end
       end)
     end
-    trace("hidden")
+    trace("hidden (collapsed %dpx)", M.collapsedActual or -1)
   end)
 end
 
@@ -401,7 +421,10 @@ local function watchdog()
   if M.state ~= "hidden" then return end
   local w = findWindow()
   if not w then
-    if not hs.settings.get(PID_KEY) then M.spawn() end
+    -- the window is gone (closed, or the app quit): bring it back, but never
+    -- spam-respawn if the launch is failing
+    local last = hs.settings.get(SPAWN_KEY) or 0
+    if os.time() - last > 30 then M.spawn() end
     return
   end
   local app = w:application()
@@ -410,6 +433,11 @@ local function watchdog()
   local f = w:frame()
   if math.abs(f.y - g.top) > 2 or math.abs(f.h - g.collapsedH) > 2 or math.abs(f.x - g.x) > 2 then
     w:setFrame({ x = g.x, y = g.top, w = g.w, h = g.collapsedH })
+    -- the app clamps to its own minimum size: remember what it actually took
+    hs.timer.doAfter(0.4, function()
+      local f2 = w:frame()
+      if f2 and f2.h > 0 then M.collapsedActual = math.max(1, math.floor(f2.h + 0.5)) end
+    end)
   end
 end
 
@@ -502,7 +530,7 @@ M.tap = tap
 
 -- --------------------------------------------------------------- niceties ---
 if M.cfg.autoHideOnBlur then
-  local wf = hs.window.filter.new(false):setAppFilter("kitty", {})
+  local wf = hs.window.filter.new(false):setAppFilter(M.cfg.app, {})
   wf:subscribe(hs.window.filter.windowUnfocused, function(win)
     if win and isOurs(win) and M.state == "shown" then M.hide() end
   end)
@@ -514,18 +542,18 @@ hs.timer.doEvery(5, watchdog)
 
 -- first run: make sure the terminal exists and is parked (invisible)
 hs.timer.doAfter(1.0, function()
-  local w = findWindow()
-  if not w then M.spawn() end
+  if not findWindow() then M.spawn() end
 end)
 
 -- ------------------------------------------------------------------ debug ---
 function M.debug()
   local w = findWindow()
   local f = w and w:frame() or nil
-  return string.format("state=%s visible=%s pid=%s frame=%s wpressed=%s used=%s tap=%s",
+  return string.format("state=%s visible=%s app=%s collapsed=%s frame=%s wpressed=%s used=%s tap=%s",
     M.state,
     tostring(w and w:isVisible()),
-    tostring(hs.settings.get(PID_KEY)),
+    M.cfg.app,
+    tostring(M.collapsedActual),
     f and string.format("%.0f,%.0f %.0fx%.0f", f.x, f.y, f.w, f.h) or "-",
     tostring(held), tostring(used), tostring(tap:isEnabled()))
 end
