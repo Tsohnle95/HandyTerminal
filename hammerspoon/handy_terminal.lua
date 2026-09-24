@@ -58,6 +58,11 @@ M.cfg = {
                           -- frames get serviced late whenever the machine is
                           -- busy (measured 3x late on a loaded system), so 60fps
                           -- with time-based interpolation degrades gracefully.
+  maxStep      = 0.10,    -- never advance more than this fraction of the slide
+                          -- in one frame.  A late timer callback then makes the
+                          -- slide slower instead of collapsing it into a single
+                          -- jump (which looks like "it doesn't slide, it just
+                          -- appears").
   autoHideOnBlur = false, -- slide away when you click into another app
 
   -- input
@@ -130,13 +135,26 @@ function isOurs(w)
   return (a and pid and a:pid() == pid) and true or false
 end
 
+local cache
 local function findWindow()
+  -- hs.window.allWindows() is a system-wide accessibility sweep (tens to
+  -- hundreds of ms on a busy machine) and this runs inside show()/hide()/the
+  -- watchdog, i.e. exactly when the slide must start.  Cache the window object;
+  -- a closed or replaced window is caught by the cheap check below.
   local pid = hs.settings.get(PID_KEY)
-  if not pid then return nil end
+  if not pid then cache = nil return nil end
+  if cache then
+    local ok, alive = pcall(function()
+      local a = cache:application()
+      return a and a:pid() == pid and cache:frame() ~= nil
+    end)
+    if ok and alive then return cache end
+  end
   for _, w in ipairs(hs.window.allWindows()) do
     local a = w:application()
-    if a and a:pid() == pid then return w end
+    if a and a:pid() == pid then cache = w return w end
   end
+  cache = nil
 end
 
 local spawnTimer
@@ -149,8 +167,9 @@ local function watchForNewWindow(pid, tries)
   end
   if found then
     if spawnTimer then spawnTimer:stop() spawnTimer = nil end
+    cache = found
     trace("drop terminal is up; parking it off screen")
-    local g = geom(M.screen or found:screen())
+    local g = geom(M.screen or M.screenHint or screenFor())
     found:application():hide()
     found:setFrame({ x = g.x, y = g.park, w = g.w, h = g.h })
     M.state = "hidden"
@@ -217,10 +236,19 @@ local smooth = function(t) return t * t * (3 - 2 * t) end
 -- onTick(r) is called with the 0..1 progress; onDone() at the end.
 local function glide(w, g, y0, y1, dur, onTick, onDone)
   local t0 = hs.timer.secondsSinceEpoch()
+  local last, r = t0, 0
   local tm
   tm = hs.timer.new(M.cfg.stepInterval, function()
-    local e = hs.timer.secondsSinceEpoch() - t0
-    local r = math.min(1, e / dur)
+    local now = hs.timer.secondsSinceEpoch()
+    local e = now - t0
+    -- Advance by the time that actually passed, but never by more than maxStep
+    -- in a single frame.  A loaded machine services this timer late (measured:
+    -- 4 visible frames instead of 22, the window jumping from parked to open);
+    -- capping the per-frame advance turns that into a slower slide, while an
+    -- idle machine still gets a frame every stepInterval.
+    r = math.min(1, r + math.min(M.cfg.maxStep or 0.10, (now - last) / dur))
+    last = now
+    if e > dur * 2.0 then r = 1 end  -- cannot deliver frames at all: finish
     local y = math.floor(y0 + (y1 - y0) * smooth(r) + 0.5)
     -- setFrame (AXFrame) is the write path macOS honours for off-screen
     -- positions; setTopLeft is silently dropped for them.
@@ -253,7 +281,9 @@ function M.show()
     return
   end
   stopGlide()
-  local scr = screenFor()
+  -- screenFor() runs an accessibility query; the 5s watchdog keeps a fresh
+  -- answer in M.screenHint so the slide can start without that stall.
+  local scr = M.screenHint or screenFor()
   local g = geom(scr)
   M.screen = scr
   M.state = "showing"
@@ -283,7 +313,7 @@ function M.hide()
   stopGlide()
   -- always use the screen we were shown on: by the time this runs the window is
   -- off-screen and w:screen() would report a different display
-  local g = geom(M.screen or w:screen())
+  local g = geom(M.screen or M.screenHint or screenFor())
   M.state = "hiding"
   trace("hide: glide %d -> %d", g.top, g.park)
   -- Hide the app only once the window is completely off the physical screen
@@ -322,6 +352,10 @@ end
 -- macOS re-applies the on-screen constraint to a *settled* window it thinks is
 -- off screen; keep the parked window hidden and parked.
 local function watchdog()
+  -- Resolve the target screen here (every 5s) rather than in show(): it is an
+  -- accessibility query, and running it while the user waits for the slide adds
+  -- a visible delay before the first frame.
+  M.screenHint = screenFor()
   if M.state ~= "hidden" then return end
   local w = findWindow()
   if not w then
@@ -330,7 +364,9 @@ local function watchdog()
   end
   local app = w:application()
   if app and not app:isHidden() then app:hide() end
-  local g = geom(M.screen or w:screen())
+  -- never derive geometry from the window itself: parked off-screen, w:screen()
+  -- reports a different display and the window would teleport on retract
+  local g = geom(M.screen or M.screenHint or screenFor())
   local f = w:frame()
   if math.abs(f.y - g.park) > 2 or math.abs(f.h - g.h) > 2 or math.abs(f.x - g.x) > 2 then
     w:setFrame({ x = g.x, y = g.park, w = g.w, h = g.h })
@@ -385,6 +421,9 @@ local tap = hs.eventtap.new({ D.keyDown, D.keyUp, D.scrollWheel, D.tapDisabledBy
     used = true
     local now = hs.timer.secondsSinceEpoch()
     if now - lastAction < M.cfg.cooldown then return true end
+    -- a gesture is user activity: discourage the system from throttling our
+    -- timers right when the slide needs every frame it can get
+    pcall(hs.caffeinate.declareUserActivity)
     local idx = hs.eventtap.event.properties
     local pd = e:getProperty(idx.scrollWheelEventPointDeltaAxis1) or 0
     local ld = e:getProperty(idx.scrollWheelEventDeltaAxis1) or 0
