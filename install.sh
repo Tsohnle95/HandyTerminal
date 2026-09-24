@@ -52,9 +52,9 @@ if [ -d "$KITTY_APP" ]; then
   fi
 else
   echo "==> kitty.app not found: the kitty driver needs it."
-  echo "    Install kitty, or set driver = \"terminal\" + app = \"Terminal\" in the"
-  echo "    config -- Terminal.app needs no install, and the module then covers"
-  echo "    its title bar (the closest Terminal.app can get to frameless)."
+  echo "    Alternatively use Terminal.app: set driver = \"terminal\", app ="
+  echo "    \"Terminal\", and ownApp = false so other Terminal windows stay protected."
+  echo "    Terminal.app needs no install; the module covers its title bar."
 fi
 
 # 3. the module --------------------------------------------------------------

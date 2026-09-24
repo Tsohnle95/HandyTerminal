@@ -1,0 +1,77 @@
+# HandyTerminal architecture
+
+This document owns the durable architecture of the repository: the Hammerspoon runtime, its two terminal drivers, their state and safety boundaries, and the cross-boundary flows. The Lua module, installer, config example, and Terminal profile remain authoritative for their literal behavior and settings.
+
+## System boundaries
+
+HandyTerminal is one macOS Hammerspoon module installed into `~/.hammerspoon`. It is not a standalone GUI app or a terminal emulator. Hammerspoon owns global input capture, macOS window control, timers, screen selection, and the lifecycle of a separate terminal window that owns the shell and interactive session.
+
+| Boundary | Owns | Does not own |
+|---|---|---|
+| Hammerspoon runtime — [`handy_terminal.lua`](../hammerspoon/handy_terminal.lua) | Config merge, gestures, app-scoped window selection, show/hide states, geometry, animation, adapters, timers, diagnostics, recovery | Shell session contents, scrollback, terminal rendering, user kitty settings |
+| Hammerspoon entry point — [`init.lua`](../hammerspoon/init.lua) | Load `hs.ipc` and require the module with a load-error alert | Runtime policy or terminal launching |
+| Kitty driver | A separate HandyKitty app identity, terminal window and shell session; reads the user's kitty config | The user's normal kitty app identity or windows |
+| Terminal driver | A Terminal.app window and shell session identified by custom title/TTY | Other Terminal windows or their contents |
+| Installer — [`install.sh`](../install.sh) | Install Hammerspoon when absent, clone kitty, copy the module, import the profile, connect init.lua | Runtime gesture/window behavior |
+| User config — [`handy_terminal_config.example.lua`](../hammerspoon/handy_terminal_config.example.lua) | Example overrides and recommended command setup | The module's built-in defaults |
+| Terminal profile — [`HandyTerminal.terminal`](../hammerspoon/HandyTerminal.terminal) | Optional Terminal.app appearance settings | Runtime correctness; the module runs without it |
+
+There is no inter-process RPC protocol between Hammerspoon and the panel for ordinary operation. Hammerspoon controls window geometry and application visibility; the terminal application's PTY owns the process session. The Terminal driver additionally uses AppleScript for window creation, title, TTY and optional profile selection.
+
+## Configuration and ownership
+
+The module's `M.cfg` table is the built-in default configuration. On load it executes `~/.hammerspoon/handy_terminal_config.lua`; when that returns a table, each supplied key replaces the corresponding default. The repository example is therefore an override file, not a second definition of built-in defaults. Consult those two Lua tables for literal values and accepted option names.
+
+The built-in `command` is `hermes`. The example config chooses a different, wrapped `hermes --tui` command. The distinction matters: the kitty driver reveals its panel by resizing, and the full-screen Hermes TUI reflows for the new terminal size; the classic inline CLI is documented in the source and README history as failing after a shrink/regrow cycle. The example also strips inherited Hermes session-identity variables while retaining `HERMES_HOME` and `HERMES_REAL_HOME`, then uses a shell wrapper so Terminal-driver process freezing cannot stop the login shell's direct child. These are example-config choices, not module-wide behavior.
+
+The terminal process owns the running command, shell, PTY, and scrollback. Module memory owns transient states (`hidden`, `showing`, `shown`, `hiding`), selected screen, focus restoration, open height, gesture latch, and timers. `hs.settings` carries selected recovery/cache values across reloads: spawn throttle timestamp, per-screen Terminal row lattice, resolved TTY, and a possibly frozen PID/timestamp. Freeze records are cleared or continued during load/watchdog recovery. Glide and measurement summaries are also retained for diagnostics. The key names and exact representation live in the module.
+
+## Driver contracts
+
+### Kitty
+
+`install.sh` copies `/Applications/kitty.app` to `/Applications/HandyKitty.app`, changes the bundle identity, and attempts an ad-hoc signature. This gives the drop an application identity that can be hidden without hiding windows in the user's normal kitty. The clone reads the user's kitty configuration and runs the configured shell command in its own window. The module launches the clone binary directly with `hs.task`; this path does not use Apple Events or require Hammerspoon-to-Terminal Automation consent.
+
+The window is created at the intended open dimensions, then parked and revealed by height changes. Kitty accepts exact pixel heights, so this driver uses a one-pixel step and does not use the Terminal row-lattice probe or process freeze. The window has no title bar; no chrome cover is needed. `shellOnExit` controls whether an interactive login shell remains after the configured command exits. Because the view resizes during the reveal, use a terminal UI that reflows on resize; the example's `hermes --tui` is the documented Hermes path.
+
+### Terminal.app
+
+This driver creates a window through a backgrounded AppleScript invocation, assigns the configured title, and optionally selects the imported profile. Since Terminal is shared with the user, configuration must set `ownApp = false` as well as `driver = "terminal"` and `app = "Terminal"`. The built-in `ownApp = true` value would treat every window in Terminal as panel-owned and defeat the foreign-window safety check. With the shared-app setting, the module identifies the panel by its title (with a conservative unreadable-title fallback) and only hides the app when no visible foreign window would be hidden with it. If another Terminal window is visible, the panel can remain as a parked sliver rather than hiding the user's window.
+
+Terminal quantizes height by character rows. The module measures the floor and row step while the app is visible, validates the result, caches it per screen, and animates only to those heights. Hidden Accessibility frame reads are not trustworthy and must not poison the cache or glide endpoints. The title bar cannot be removed, so a Hammerspoon canvas in the dark chrome tone (`#1C1B22`) covers it only in dark appearance while the panel is focused. The overlay does not activate the app, but it absorbs clicks so hidden traffic lights cannot be hit. The optional profile supplies a Catppuccin palette and translucent/blurred background only.
+
+This driver uses AppleScript and therefore needs the user's one-time Automation approval for Hammerspoon to control Terminal. For glide smoothness it may SIGSTOP the foreground command during the visible resize, then SIGCONT it after the transition. It only freezes a process when the parent chain proves resuming it is safe; an uncertain chain skips the freeze. TTY resolution and process inspection run asynchronously away from the input callback.
+
+## Cross-boundary flows
+
+### Gesture to panel
+
+1. The event tap in the module captures a physical backtick. If the key is released without scrolling, it posts a marked synthetic backtick so ordinary typing still works.
+2. A scroll while held chooses show or hide; a per-hold latch swallows trackpad momentum so it cannot reverse a transition. Command–Option–backtick calls the same toggle as a fallback.
+3. The event callback schedules work through a retained timer. It does not perform window operations inside the event callback.
+4. `screenFor` selects the focused window's display, pointer display, or primary display according to config. A fresh screen hint is prepared before the gesture where possible.
+5. The driver prepares the panel, then `glide` changes only height with explicit zero-duration frame writes. Screen changes are snapped while hidden, so visible animation has fixed x/y.
+
+### Spawn, hide, and recovery
+
+At load, the module first looks up the existing panel by app/window identity, so reloading Hammerspoon re-adopts its still-running terminal process; it schedules a spawn only when the panel is absent. A five-second watchdog checks for missing windows while hidden. Kitty spawn is a direct binary launch; Terminal spawn writes a temporary AppleScript file and starts `osascript` in the background so a first-time consent dialog cannot block Hammerspoon's main loop. A 50 ms window poll adopts the new window by ID for up to 60 seconds, applies initial geometry, measures Terminal chrome/lattice where needed, and parks it. A persisted 15-second guard limits repeat attempts after a launch is attempted; a missing kitty binary fails its preflight before a launch timestamp is written.
+
+Show records the prior focused window. Hiding reverses the height glide, then hides the owned app only when that is safe and restores prior focus. While hidden, the watchdog restores parked geometry, refreshes screen hints, releases stale freezes, and respawns a missing panel subject to a throttle. `M.kill()` intentionally ends the panel session: Kitty quits the cloned app; Terminal sends CONT/HUP to processes on the panel's cached TTY before closing its titled window, after which the watchdog can create a fresh panel.
+
+## Invariants and trust boundaries
+
+- Every visible frame write is immediate (`duration = 0`); the glide owns animation timing. A default per-window animation would restart on each frame and fight the glide.
+- Visible motion changes height only. Cross-display x/y changes happen while hidden.
+- Terminal's hidden geometry reads are untrusted. Only validated, visible measurements may update its per-screen row lattice; heights below the validated floor are not valid glide endpoints.
+- One held-key gesture triggers at most one action, even while scroll momentum continues.
+- Timers and objects that must receive callbacks are retained. The module avoids system-wide window sweeps and scopes lookups to the configured app.
+- Hiding a shared app is conditional on checking for visible foreign windows with `ownApp = false`. If inspection fails, the safe result is to leave the app visible.
+- Process signals target processes resolved from the panel's TTY. A persisted freeze is time-bounded and thawed on recovery; unsafe process ancestry means skip freeze.
+- The user config is executable Lua and its `command` is passed to the user's login shell. Treat config and command values as trusted local code. The installer also downloads Hammerspoon's latest release when needed and may replace the HandyKitty clone when the installed kitty version differs.
+- Accessibility approval grants Hammerspoon global input/window access. The Terminal driver adds the separate Apple Events trust boundary. The kitty driver avoids that boundary by launching its binary directly.
+
+## Validation evidence and limits
+
+There are no checked-in automated tests or CI workflows. `M.debug()`, `M.selftest()`, `M.measure()` and `frameTrace` are runtime diagnostics; selftest/measure open and close the live panel, so use them only in a session where that interaction is safe. Static repository checks are listed in [operations](operations.md).
+
+The former README reported nominal 0.5-second slides around 19 distinct writes with a maximum 17 ms interval, 2–17 ms gesture-to-first-frame latency, stable x/y during a cross-screen open, a safe process-freeze sample, and a Kitty Ink-TUI shrink/regrow check. Those measurements were not reproduced during this documentation bootstrap. They are historical observations, not a CI guarantee or a claim about every macOS, Hammerspoon, Terminal, kitty, display, or Hermes version.
