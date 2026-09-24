@@ -27,4 +27,10 @@ return {
   flip = false,            -- swap scroll direction
   autoHideOnBlur = false,  -- slide away when you click into another app
   -- autoHideOnBlur = true,
+
+  -- Background opacity of the drop terminal (1 = solid).  The drop inherits
+  -- kitty.conf, so a very glassy theme can leave the panel almost invisible
+  -- over a dark wallpaper; 0.9 keeps it clearly readable while staying glassy.
+  opacity = 0.90,
+  -- opacity = 0.6,        -- if you want it exactly as glassy as the theme
 }

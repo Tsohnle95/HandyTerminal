@@ -15,18 +15,23 @@
 --     return { command = "hermes", slide = 0.4 }
 --
 -- How the slide works (this is the interesting part; macOS fights you):
---   * macOS refuses to keep a *settled* visible window above the top of the
---     usable screen: it snaps the top edge back to the menu bar within ~0.5s of
---     the window "arriving" somewhere.
---   * A *partially* off-screen position IS accepted while position writes keep
---     arriving faster than that snap-back check.  Measured with the 8ms step:
---     200 ticks in 1.60s, the window reports exactly the y written, 0px deviation.
---   * Only the AXFrame write path (hs.window:setFrame) is honoured for
---     off-screen positions; AXPosition (hs.window:setTopLeft) is silently
---     dropped for them.
---   So: slide the window with a stream of setFrame() calls at a constant
---   height.  Constant height also means kitty never has to re-layout or repaint
---   its grid during the slide (~9% of one core measured) -> no flicker.
+--   * macOS never *displays* a visible window above the top of the usable
+--     area: it silently pins the top edge to the menu bar.  Writes that move a
+--     window above that line are honoured by the accessibility frame while the
+--     screen shows nothing (measured: 124 frames of motion, 0px of visible
+--     movement) -- so a translation "slide" just appears.
+--   * All motion therefore happens in legal geometry: the top edge stays
+--     pinned just below the menu bar and the HEIGHT animates from a 24px
+--     sliver (kitty refuses to render below 24px) to the open height.
+--   * The frames come from a 60fps timer advancing by wall-clock time, capped
+--     at maxStep per frame, so a loaded machine slows the slide instead of
+--     collapsing it into one jump.  The app is hidden only after a retract has
+--     finished: "away" is then really gone, and the way back starts from a
+--     legal on-screen sliver with nothing to fight.
+--   * The drop is born at full height and hidden immediately, so the shell's
+--     startup output lands in a full-height grid; it is parked to the sliver
+--     once it has settled.  (Spawned at one row tall, the startup output
+--     scrolls away and the first reveal shows an empty panel.)
 
 local M = {}
 
@@ -77,6 +82,14 @@ M.cfg = {
   scrollThreshold = 1,    -- minimum scroll delta to count as a gesture
   cooldown     = 0.30,    -- seconds; ignore further scrolls during a hold
   flip         = false,   -- true if down/up feel inverted on your setup
+
+  -- appearance
+  opacity      = 0.90,    -- background opacity of the drop terminal.  The
+                          -- drop inherits kitty.conf, whose glassy 0.6 can
+                          -- leave the panel almost invisible over a dark
+                          -- wallpaper (measured on a night-sky desktop: the
+                          -- panel could not be told apart from the sky).
+                          -- 1 = solid, lower = more see-through.
 
   -- which screen the drop lives on: "focused" (the screen of the window you are
   -- working in), "mouse" (the screen under the pointer), "primary" (menu bar)
@@ -175,10 +188,12 @@ local function watchForNewWindow(pid, tries)
   if found then
     if spawnTimer then spawnTimer:stop() spawnTimer = nil end
     cache = found
-    trace("drop terminal is up; parking it off screen")
-    local g = geom(M.screen or M.screenHint or screenFor())
-    found:setFrame({ x = g.x, y = g.top, w = g.w, h = g.collapsedH })
+    -- Hide the app right away, but do NOT shrink the window yet: the shell is
+    -- still printing its startup output and it should land in a full-height
+    -- grid (see M.spawn).  The 5s watchdog shrinks and parks the window on its
+    -- next tick -- while the app is hidden, so none of the settling shows.
     found:application():hide()
+    trace("drop terminal is up; hiding it while the shell settles")
     M.state = "hidden"
   elseif tries > 200 and spawnTimer then
     -- 200 * 0.05s = 10s
@@ -205,12 +220,18 @@ function M.spawn()
   -- would throw the user's session away on every reload.  A plain backgrounded
   -- child survives reloads -- and even quitting Hammerspoon -- until it is
   -- killed or the machine reboots.
+  -- Born at FULL open size, hidden immediately (the watcher below hides it as
+  -- soon as the window exists): the shell's startup output (prompt, splash)
+  -- then lands in a full-height grid instead of scrolling through a one-row
+  -- window, so the first reveal shows a real terminal rather than an empty
+  -- panel with a lone prompt line at the top.
   local script = string.format(
     "cd ~; %s -o hide_window_decorations=yes -o shell_integration=no-title " ..
     "-o tab_bar_style=hidden -o confirm_os_window_close=0 -o remember_window_size=no " ..
+    "-o background_opacity=%.2f " ..
     "-o initial_window_width=%d -o initial_window_height=%d -T %q %s " ..
     ">/dev/null 2>&1 & echo $!",
-    M.cfg.kitty, g.w, g.collapsedH, M.cfg.title, shell)
+    M.cfg.kitty, M.cfg.opacity, g.w, g.openH, M.cfg.title, shell)
   trace("spawning drop terminal")
   local out = hs.execute(script) or ""
   local pid = tonumber(out:match("%d+"))
@@ -300,9 +321,17 @@ function M.show()
     return
   end
   stopGlide()
-  -- screenFor() runs an accessibility query; the 5s watchdog keeps a fresh
-  -- answer in M.screenHint so the slide can start without that stall.
-  local scr = M.screenHint or screenFor()
+  -- screenFor() runs an accessibility query; the 5s watchdog and the hold key
+  -- both keep a fresh answer in M.screenHint so the slide can start without
+  -- that stall.  If the answer is missing or older than 1.5s (the focus moved
+  -- right before the gesture), resolve it now rather than opening on the
+  -- screen the user just left.
+  local scr = M.screenHint
+  local now = hs.timer.secondsSinceEpoch()
+  if not scr or not M.hintAt or (now - M.hintAt) > 1.5 then
+    scr = screenFor()
+    M.screenHint, M.hintAt = scr, now
+  end
   local g = geom(scr)
   M.screen = scr
   M.state = "showing"
@@ -368,6 +397,7 @@ local function watchdog()
   -- accessibility query, and running it while the user waits for the slide adds
   -- a visible delay before the first frame.
   M.screenHint = screenFor()
+  M.hintAt = hs.timer.secondsSinceEpoch()
   if M.state ~= "hidden" then return end
   local w = findWindow()
   if not w then
@@ -418,6 +448,15 @@ local tap = hs.eventtap.new({ D.keyDown, D.keyUp, D.scrollWheel, D.tapDisabledBy
       end
       held, used = true, false
       heldFlags = { shift = flags.shift or nil }
+      -- The user is about to gesture: refresh the target screen now.  This is
+      -- an accessibility query, but at this point there are still hundreds of
+      -- ms before the first scroll lands (and it runs outside the tap
+      -- callback), so the drop comes down on the screen the user is actually
+      -- on instead of whichever screen was focused up to 5s ago.
+      hs.timer.doAfter(0, function()
+        M.screenHint = screenFor()
+        M.hintAt = hs.timer.secondsSinceEpoch()
+      end)
       return true
     else
       if not held then return true end
