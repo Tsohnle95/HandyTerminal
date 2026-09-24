@@ -15,8 +15,9 @@
 -- surface.  Terminal.app is otherwise unused here, so the drop can own it
 -- without ever touching the user's kitty windows.  (Point `app` at another
 -- terminal in the config if that changes; the module only ever manipulates the
--- window whose title matches `title` -- or, when the app has exactly one
--- window, that window, as a fallback for when a title cannot be read yet.)
+-- window whose title matches `title` -- a window it spawned is identified by
+-- id even before its title lands, and a lone window with no readable title is
+-- treated as ours as a last resort.)
 --
 -- How the slide works (this is the interesting part; macOS fights you):
 --   * macOS never *displays* a visible window above the top of the usable
@@ -152,17 +153,23 @@ function isOurs(w)
   local a = w:application()
   if not a or a:name() ~= M.cfg.app then return false end
   local ok, t = pcall(function() return w:title() end)
-  if ok and type(t) == "string" and t:find(M.cfg.title, 1, true) ~= nil then return true end
-  -- Fallback: the drop owns this app, so when the app has exactly one window
-  -- that window is ours even if the title never arrived -- a first-run consent
-  -- prompt can hold an Apple Event's reply hostage for a long time while the
-  -- window it created already exists on screen.
+  local readable = ok and type(t) == "string" and t ~= ""
+  if readable then return t:find(M.cfg.title, 1, true) ~= nil end
+  -- Fallback, title unreadable: the drop owns this app, so when the app has
+  -- exactly one window that window is ours -- a first-run consent prompt can
+  -- hold the title-setting Apple Event's reply hostage for a long time while
+  -- the window it created already exists on screen.  Only for an *unreadable*
+  -- title, though: a readable title that does not match is almost always a
+  -- window the user opened themselves, and adopting it would park and hide
+  -- their session.  (Spawned windows are adopted by window id, so they do not
+  -- depend on this branch.)
   local wins
   local ok2 = pcall(function() wins = a:allWindows() end)
   return (ok2 and wins and #wins == 1) and true or false
 end
 
 local cache
+local spawnBefore -- window ids present just before our last spawn
 local function findWindow()
   -- hs.window.allWindows() is a system-wide accessibility sweep (tens to
   -- hundreds of ms on a busy machine) and this runs inside show()/hide()/the
@@ -185,12 +192,23 @@ end
 local spawnTimer
 local function watchForNewWindow(tries)
   tries = tries or 0
-  local found
+  local found, newborn
   for _, w in ipairs(hs.window.allWindows()) do
-    if isOurs(w) then found = w break end
+    if not newborn then
+      local app = w:application()
+      if app and app:name() == M.cfg.app then
+        local okid, id = pcall(function() return w:id() end)
+        if okid and spawnBefore and id and not spawnBefore[id] then newborn = w end
+      end
+    end
+    if not found and isOurs(w) then found = w end
   end
+  -- A window that did not exist before the spawn is the newborn: adopt it by
+  -- id, which works even while its custom title has not landed yet.
+  found = newborn or found
   if found then
     if spawnTimer then spawnTimer:stop() spawnTimer = nil end
+    spawnBefore = nil
     cache = found
     local g = geom(M.screen or M.screenHint or screenFor())
     -- Hide the app right away (the window is invisible from here on), then
@@ -229,6 +247,7 @@ local function watchForNewWindow(tries)
     -- answered before giving up on the window
     spawnTimer:stop()
     spawnTimer = nil
+    spawnBefore = nil
     trace("drop terminal never appeared")
   end
 end
@@ -246,6 +265,13 @@ function M.spawn()
     "-e 'end tell'",
     M.cfg.app, asEscape(cmd), asEscape(M.cfg.title))
   trace("spawning drop terminal (%s)", M.cfg.app)
+  -- Record which windows already exist: the newborn is adopted by id, which
+  -- works even if the custom title never lands on it.
+  spawnBefore = {}
+  for _, w in ipairs(hs.window.allWindows()) do
+    local okid, id = pcall(function() return w:id() end)
+    if okid and id then spawnBefore[id] = true end
+  end
   -- Run it backgrounded on purpose: the first time this runs, macOS may put up
   -- its one-time "wants to control Terminal" consent prompt, and a foreground
   -- osascript would block Hammerspoon's main thread -- freezing the slide and
