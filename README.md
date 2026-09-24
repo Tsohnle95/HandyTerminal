@@ -9,7 +9,7 @@ A drop-down terminal for macOS that slides down from the top edge of the screen.
 
 It is a plain [kitty](https://sw.kovidgoyal.net/kitty/) window running an
 interactive shell, so whatever you load in it (an agent, an editor, a long
-build) stays alive while the terminal is parked off-screen. Pull it down, use
+build) stays alive while the terminal is collapsed to a sliver at the top. Pull it down, use
 it, send it back up — it will be waiting exactly as you left it. On a fresh boot
 you get a blank shell.
 
@@ -38,7 +38,7 @@ Create `~/.hammerspoon/handy_terminal_config.lua`:
 return {
   command = "",            -- "" = plain interactive shell (default)
   -- command = "hermes",   -- or start something on top of the shell
-  slide = 0.35,            -- slide duration in seconds
+  slide = 0.5,             -- slide duration in seconds
   heightFraction = 0.45,   -- open height, fraction of the usable screen height
   screen = "focused",      -- "focused" | "mouse" | "primary"
   flip = false,            -- swap the scroll direction if it feels wrong
@@ -55,39 +55,47 @@ session survives the reload).
 
 ## How the slide works
 
-macOS actively resists a window being parked above the top of the screen: a
-*settled* window gets its top edge snapped back down to the menu bar within
-about half a second — and it does that to every app, Finder windows included.
-Four things make a real slide possible anyway:
+macOS does not *display* a window above the top of the usable area. It does not
+have to refuse the write, either: a window whose top edge sits above the usable
+area reports that position perfectly — `hs.window:frame()` reads back exactly
+what was written, frame after frame — while **the screen shows nothing**,
+because the window server pins a visible window's top edge to the usable area.
+Measured with a 2-second slide: **124 accessibility frames of movement, 0 px
+deviation in the frame readback, and the screen went from "hidden" straight to
+"fully open" with zero intermediate frames.** That is what "it doesn't slide,
+it just appears" looks like from the inside.
 
-1. **AXFrame, not AXPosition.** Off-screen coordinates written through
-   `hs.window:setFrame()` (a single AXFrame set) are honoured. The same
-   coordinates written through `setTopLeft()` (AXPosition alone) are silently
-   dropped — the window simply does not move. (This is the one that makes naive
-   attempts look like "the animation does nothing".)
-2. **Keep writing, on wall-clock time.** The snap-back only fires once a window
-   settles, so the slide writes a new `setFrame()` every frame (60 fps), with
-   each position computed from the wall clock: a late frame skips ahead instead
-   of stretching the slide, so it degrades gracefully on a busy machine, and
-   macOS never gets a chance to fight it mid-slide. Measured on an idle one:
-   **200 ticks in 1.60 s at 8 ms**, the window reporting exactly the y we wrote
-   every time (**0 px deviation**).
-3. **Translate, never resize.** The height is constant for the whole slide, so
-   kitty never re-lays-out or repaints its grid (measured: ~9 % of one core for
-   a full slide). Animating window *size* instead forces a terminal reflow and
-   repaint on every frame — that is where tearing and half-painted frames come
-   from, and it is why the "animate the height" version felt janky.
-4. **Be in front, and vanish at the right moment.** The window is raised and
-   focused *before* it travels (otherwise it slides in behind whatever you are
-   looking at and looks chopped up), and on the way up the app is hidden only
-   once the bottom edge has passed the top of the *physical* screen (`y + h <= 0`)
-   — hiding earlier makes the terminal disappear halfway up.
+(An earlier version of this file documented the opposite with the same
+measurements — AXFrame honoured, a write every 8 ms, no snap-back. Every one of
+those measurements was true. They were measuring the accessibility frame, not
+the screen. Screen captures taken during the slide are what settled it.)
 
-Two related details: the window is parked with a gap big enough to clear the
-menu bar (`parkGap = 40`), because a parked window that ends 8 px inside the
-screen shows through the translucent menu bar as a dark band; and the app is
-spawned detached, so a Hammerspoon config reload (or quitting Hammerspoon) does
-not kill your session.
+So all motion happens in geometry macOS is happy to display:
+
+1. **The top edge never moves.** The window's top is pinned just below the menu
+   bar for its whole life. Nothing about that geometry can be constrained, so
+   nothing fights the animation.
+2. **The height animates.** Collapsed, the window is a 24 px sliver at the top
+   (kitty's smallest window); a slide is a reveal down to `heightFraction` of
+   the usable height. A terminal anchors its content to the bottom of the grid,
+   so the shell output travels down with the window's bottom edge while newer
+   scrollback is revealed above it — it reads as a slide, not a resize.
+3. **Frames on wall-clock time, capped.** One frame per `stepInterval` (16 ms),
+   each advancing by the time that actually elapsed but never more than
+   `maxStep` (8 %) of the slide. On a loaded machine the timer callbacks land
+   late — measured at 3.3x late here — and that cap is what turns "late" into a
+   slower slide instead of a single jump.
+4. **The app is hidden only once it is a sliver.** During a retract the window
+   stays visible (the compositor is the thing animating it) and goes away at the
+   end, where a 24 px state is invisible anyway; on the way back in it is
+   already legal before anything is shown, so the unhide has nothing to
+   constrain. The window is also raised and focused *before* the reveal, or it
+   comes down behind whatever you are looking at.
+
+Two related details: `hs.window.animationDuration` does **not** animate
+`setFrame()` (a single set is instant — the frames have to be written by hand);
+and the app is spawned detached, so a Hammerspoon config reload (or quitting
+Hammerspoon) does not kill your session.
 
 The shell inside is started as `/bin/zsh -i`. Run your shell rc exactly once:
 wrapping it as `zsh -lic 'exec zsh -il'` sources `~/.zshrc` twice and prints

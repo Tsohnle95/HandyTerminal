@@ -5,7 +5,7 @@
 return {
   -- What to run inside the drop terminal.
   --   ""         -> a plain interactive shell (default): a blank terminal you
-  --                 load anything into; it stays alive while parked.
+  --                 load anything into; it stays alive while collapsed.
   --   "hermes"   -> start your agent on top of the shell; when the agent exits
   --                 you are dropped back into the same shell.
   -- The fragment runs via `/bin/zsh -ic`, so your ~/.zshrc PATH applies.
@@ -15,11 +15,14 @@ return {
   -- command = "hermes",
   -- command = "hermes --continue",
 
-  slide = 0.35,            -- seconds for the slide in / out
+  slide = 0.5,             -- seconds for the slide in / out
   heightFraction = 0.45,   -- open height as a fraction of the usable screen
   minHeight = 280,         -- px floor for the open height
   maxHeight = 560,         -- px ceiling (0 = no ceiling)
-  parkGap = 40,            -- px of off-screen travel; must clear the menu bar
+  collapsedHeight = 24,    -- px height when away.  kitty will not go below
+                           -- 24 px (its smallest window), and the window is only
+                           -- ever a sliver at the top -- it is never parked above
+                           -- the screen, which macOS would not display.
   screen = "focused",      -- "focused" | "mouse" | "primary"
   flip = false,            -- swap scroll direction
   autoHideOnBlur = false,  -- slide away when you click into another app
