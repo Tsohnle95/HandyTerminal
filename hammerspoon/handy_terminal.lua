@@ -383,8 +383,11 @@ function M.hide()
   glide(w, g, h0, g.collapsedH, M.cfg.slide, nil, function()
     M.state = "hidden"
     w:setFrame({ x = g.x, y = g.top, w = g.w, h = g.collapsedH })
-    -- read the clamped height back a beat later (see watchForNewWindow)
+    -- read the clamped height back a beat later (see watchForNewWindow);
+    -- bail if a new show started meanwhile -- a mid-slide frame would
+    -- masquerade as the clamped height
     hs.timer.doAfter(0.4, function()
+      if M.state ~= "hidden" then return end
       local f = w:frame()
       if f and f.h > 0 then M.collapsedActual = math.max(1, math.floor(f.h + 0.5)) end
     end)
@@ -434,7 +437,9 @@ local function watchdog()
   if math.abs(f.y - g.top) > 2 or math.abs(f.h - g.collapsedH) > 2 or math.abs(f.x - g.x) > 2 then
     w:setFrame({ x = g.x, y = g.top, w = g.w, h = g.collapsedH })
     -- the app clamps to its own minimum size: remember what it actually took
+    -- (bail if a show started meanwhile -- mid-slide frames are not a clamp)
     hs.timer.doAfter(0.4, function()
+      if M.state ~= "hidden" then return end
       local f2 = w:frame()
       if f2 and f2.h > 0 then M.collapsedActual = math.max(1, math.floor(f2.h + 0.5)) end
     end)
