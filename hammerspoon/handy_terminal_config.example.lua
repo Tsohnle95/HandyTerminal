@@ -76,11 +76,11 @@ return {
   -- the command exits you are left at a shell prompt in the same window.
   --
   -- USE `hermes --tui` -- the full-screen Ink front-end. Both drivers animate
-  -- window height. Kitty accepts exact pixel heights and keeps its foreground
-  -- TUI live so text redraws as the panel changes height. Terminal.app moves
-  -- by character rows and can freeze a safely wrapped foreground command
-  -- during the visible resize. The Ink TUI re-lays-out after a resize, while
-  -- the classic inline CLI reads the grid once and can be left blank after a
+  -- window height. Kitty accepts exact pixel heights and keeps its command
+  -- live so text redraws as the panel changes height. Terminal.app moves by
+  -- character rows and can freeze a safely wrapped foreground command during
+  -- the visible resize. The Ink TUI re-lays-out after a resize, while the
+  -- classic inline CLI reads the grid once and can be left blank after a
   -- shrink/regrow cycle.
   -- In the Ink TUI, Ctrl+C (twice) drops you back at a prompt in the same
   -- window, and `hermes --tui` starts a fresh one.
