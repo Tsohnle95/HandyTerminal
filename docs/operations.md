@@ -21,7 +21,7 @@ Grant Accessibility in System Settings → Privacy & Security → Accessibility.
 
 ## Configuration and reload
 
-Copy `hammerspoon/handy_terminal_config.example.lua` to `~/.hammerspoon/handy_terminal_config.lua`, edit the returned table, then reload Hammerspoon from its menu bar menu. Reload re-adopts the existing terminal window, so its running shell session survives. The example contains the recommended kitty driver setup and comments for each override. The module's built-in defaults are in `M.cfg` in [`handy_terminal.lua`](../hammerspoon/handy_terminal.lua); the example overrides those values. In particular, the built-in command is `hermes`, while the example recommends its wrapped `hermes --tui` invocation. A custom command is run in the panel's login shell.
+Copy `hammerspoon/handy_terminal_config.example.lua` to `~/.hammerspoon/handy_terminal_config.lua`, edit the returned table, then reload Hammerspoon from its menu bar menu. Reload re-adopts the existing terminal window, so its running shell session survives. The example contains the recommended kitty driver setup and comments for each override. The module's built-in defaults are in `M.cfg` in [`handy_terminal.lua`](../hammerspoon/handy_terminal.lua); the example overrides those values. The panel retracts when it loses focus by default and leaves the clicked app focused; set `autoHideOnBlur = false` only if you want it to remain open while you work elsewhere. In particular, the built-in command is `hermes`, while the example recommends its wrapped `hermes --tui` invocation. A custom command is run in the panel's login shell.
 
 The Hermes-specific example removes inherited `HERMES_*`, `_HERMES_*`, and `AI_AGENT` identity variables while keeping `HERMES_HOME` and `HERMES_REAL_HOME`. It then runs `hermes --tui` under a wrapper used by Terminal's safe-freeze check. If you replace this with another command, review the comments next to `command` and `freezeSlide` in the example and the process-safety section of the [architecture guide](architecture.md).
 
@@ -56,7 +56,8 @@ These diagnostics trigger real show/hide operations. `selftest()` posts syntheti
 
 | Symptom | Check | Source and evidence |
 |---|---|---|
-| Gestures do nothing | Confirm Hammerspoon has Accessibility permission, reload it, and inspect the `tap` status in `debug()`. | `tap` and `M.show`/`M.hide` in the module; controlled `selftest()` if live interaction is safe. |
+| Gestures do nothing | Confirm Hammerspoon has Accessibility permission, reload it, and inspect the `tap` status in `debug()`. Hold backtick and scroll down to show or up to hide; you can change direction without releasing it. | `tap` and `M.show`/`M.hide` in the module; controlled `selftest()` if live interaction is safe. |
+| Panel stays open after clicking away | Check that the user config has not set `autoHideOnBlur = false`; the default retracts the panel and leaves the newly focused app in front. | `autoHideOnBlur` and the app-scoped window-unfocused watcher in the module. |
 | Panel opens on the wrong display, or Terminal motion is irregular | Check `screen`, `heightFraction`, Terminal row-lattice state, and `frameTrace`. | `screenFor`, `geom`, `probeLattice`, `glide`; `measure()` is a live diagnostic. |
 | Kitty panel does not appear | Confirm the configured `kittyBin` exists and HandyKitty matches the installed kitty version; rerun installer after a kitty upgrade. | `M.spawn`, `watchForNewWindow`, and the five-second watchdog; `debug()` and Hammerspoon logs. |
 | Terminal panel does not appear | Confirm `driver`/`app`, allow Automation access, and check the Hammerspoon console for the spawn timeout/profile message. | Terminal adapter in `M.spawn`; `watchForNewWindow`; `debug()`. |

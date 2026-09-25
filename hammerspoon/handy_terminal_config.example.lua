@@ -120,7 +120,7 @@ return {
   --    (keep the `; :`: a lone command would let the shell replace the
   --    wrapper instead of forking it).
 
-  slide = 0.5,             -- seconds for the panel slide
+  slide = 0.3,             -- seconds for the panel slide
   stepInterval = 0.016,    -- glide tick (16 ms = 60 fps)
   maxStep = 0.08,          -- per-frame cap as a fraction of the slide: a
                            -- loaded machine stretches the slide instead of
@@ -139,8 +139,7 @@ return {
                            -- automatically if you zoom the font).
   screen = "focused",      -- "focused" | "mouse" | "primary"
   flip = false,            -- swap scroll direction
-  autoHideOnBlur = false,  -- hide when you click into another app
-  -- autoHideOnBlur = true,
+  autoHideOnBlur = true,   -- retract when the panel loses focus
   freezeSlide = true,      -- Terminal.app only: SIGSTOP the foreground process
                            -- during visible resizing when safe resume is
                            -- proven; see the wrapper note on `command` above.

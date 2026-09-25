@@ -3,7 +3,7 @@
 --   hold ` + scroll down    -> the panel slides open from the top edge
 --   hold ` + scroll up      -> the panel slides closed to the top edge
 --   tap ` alone             -> types a normal backtick
---   cmd+alt+`               -> same as the scroll gesture (fallback toggle)
+--   cmd+alt+`               -> toggle the panel (fallback)
 --
 -- The panel is a real Terminal.app window running M.cfg.command in the
 -- window's own shell.  It survives being parked: pull it down, use it, send it
@@ -49,10 +49,10 @@
 --       5..45) or it is discarded in favour of the previous known-good one;
 --     - never write a height below the validated floor.
 --
--- * ONE HOLD = ONE GESTURE: once a scroll has triggered a show/hide, the rest
---   of that hold (including trackpad momentum, which can keep emitting ticks
---   for over a second) is swallowed.  Without the latch, a late momentum tick
---   re-triggers the opposite action and the slide reverses mid-flight.
+-- * ONE HOLD CAN ISSUE REPEATED DIRECTIONAL COMMANDS: scrolling down requests
+--   show and scrolling up requests hide, so the user can change direction
+--   without releasing the backtick. Trackpad momentum events are swallowed
+--   without becoming commands; otherwise inertia could reverse a slide.
 --
 -- * TERMINAL'S FOREGROUND COMMAND IS FROZEN DURING VISIBLE RESIZING (v4.3).
 --   A height glide sends many resize notifications; freezing the safe command
@@ -93,10 +93,9 @@
 --   a canvas strip exactly the height of the bar, filled with the bar's own
 --   colour (measured #1C1B22 in dark mode): same colour as what it hides, so
 --   the cover is invisible and the only thing that disappears is the chrome.
---   It is shown only while the drop's own window is focused -- with
---   autoHideOnBlur off (the default) a panel can sit open while the user
---   works elsewhere, and an always-on strip would then float over whatever
---   window happens to be at the top of the screen.
+--   It is shown only while the drop's own window is focused -- when
+--   autoHideOnBlur is disabled, a panel can sit open while the user works
+--   elsewhere, and an always-on strip would then float over that window.
 --
 -- * THE DROP OWNS A KITTY (v5.0).  Terminal.app cannot be made frameless --
 --   its title bar can only be covered (v4.5, below) -- so the default driver
@@ -214,14 +213,14 @@ M.cfg = {
 
   -- motion. Both drivers glide window height; Kitty accepts exact pixels,
   -- while Terminal.app uses its measured row lattice.
-  slide        = 0.50,    -- seconds for the panel slide in / out
+  slide        = 0.30,    -- seconds for the panel slide in / out
   stepInterval = 0.016,   -- glide tick (16ms = 60fps).  Terminal writes are skipped
                           -- when the lattice value has not changed, so the
                           -- real write cadence is about one per row step.
   maxStep      = 0.08,    -- never advance more than this fraction
                           -- in one frame: a loaded machine slows the slide
                           -- instead of collapsing it into a jump.
-  autoHideOnBlur = false, -- hide when you click into another app
+  autoHideOnBlur = true,  -- retract when the panel loses focus
   freezeSlide  = true,    -- Terminal.app only: SIGSTOP the safe foreground
                           -- command during visible resizing, then resume.
   prerender    = 0.08,    -- seconds: let the hidden Kitty window settle at its
@@ -230,7 +229,7 @@ M.cfg = {
 
   -- input
   keycode      = 50,      -- ` / ~ on a US layout
-  scrollThreshold = 1,    -- minimum accumulated scroll delta per held gesture
+  scrollThreshold = 1,    -- minimum accumulated delta per direction before a command
   flip         = false,   -- true if down/up feel inverted on your setup
 
   -- which screen the drop lives on: "focused" (the screen of the window you
@@ -1234,13 +1233,21 @@ M.screen = nil              -- screen the drop lives on (remembered at show time
 M.prevWindow = nil          -- to restore focus after a retract
 M.openH = nil               -- last known-good open height (hide fallback when
                             -- a live readback is unavailable)
-M.fired = false             -- one hold = one gesture (set on the first scroll)
+-- Deferred callbacks may finish after a later scroll direction supersedes them.
+local transitionId = 0
+local function transitionIsCurrent(id, state)
+  return transitionId == id and M.state == state
+end
 
 function M.show()
   if M.state == "shown" or M.state == "showing" then return end
+  transitionId = transitionId + 1
+  local thisTransition = transitionId
   local previousState = M.state
   local w = findWindow()
   if not w then
+    M.state, M.openH = "hidden", nil
+    if M.fgz then thawNow("panel missing before show") end
     M.spawn()
     return
   end
@@ -1249,8 +1256,8 @@ function M.show()
   local focused = hs.window.focusedWindow()
   if focused and not isOurs(focused) then M.prevWindow = focused end
   M.state = "showing"
-  local scr = (M.cfg.driver == "kitty" and
-               (previousState == "hiding" or previousState == "showing"))
+  local scr = (previousState == "hiding" or
+               (M.cfg.driver == "kitty" and previousState == "showing"))
               and (M.screen or freshScreen()) or freshScreen()
   M.screen = scr
   if M.cfg.driver == "kitty" then
@@ -1268,7 +1275,7 @@ function M.show()
     thawSavedFreeze("kitty live resize")
 
     local function finishShow()
-      if M.state ~= "showing" then return end
+      if not transitionIsCurrent(thisTransition, "showing") then return end
       M.state = "shown"
       M.openH = openH
       thawNow("show done")
@@ -1279,7 +1286,7 @@ function M.show()
       -- Reversing a close starts at the current visible height, while Kitty's
       -- live TUI redraws with each grid resize.
       local function beginSlide()
-        if M.state ~= "showing" then return end
+        if not transitionIsCurrent(thisTransition, "showing") then return end
         local startH = frameH(w) or floor
         startH = math.max(floor, math.min(openH, math.floor(startH + 0.5)))
         trace("show (kitty height, %d -> %d)", startH, openH)
@@ -1294,7 +1301,7 @@ function M.show()
     -- then shrink and reveal it while its TUI handles the changing grid.
     w:setFrame({ x = gm.x, y = gm.top, w = gm.w, h = openH }, 0)
     deferGlide(math.max(0, M.cfg.prerender or 0), function()
-      if M.state ~= "showing" then return end
+      if not transitionIsCurrent(thisTransition, "showing") then return end
       w:setFrame({ x = gm.x, y = gm.top, w = gm.w, h = floor }, 0)
       w:application():unhide()
       w:setFrame({ x = gm.x, y = gm.top, w = gm.w, h = floor }, 0)
@@ -1322,6 +1329,38 @@ function M.show()
     openExact = L.floor + math.floor((gm.openH - L.floor) / L.step) * L.step
   end
   thawStale()
+
+  -- A direction change during Terminal's visible retract reverses from the
+  -- live row height. Keep the current grid and frozen buffer instead of
+  -- pre-rendering at full size and snapping back to the parked floor.
+  if previousState == "hiding" and w:isVisible() then
+    local startH = frameH(w) or floorHere
+    startH = math.max(floorHere, math.min(openExact, math.floor(startH + 0.5)))
+    if L and L.step > 0 then
+      startH = floorHere + math.floor((startH - floorHere) / L.step) * L.step
+    end
+    M.openH = openExact
+    w:raise()
+    w:focus()
+    syncShield(w, true)
+    local frozen = M.fgz ~= nil or freezeNow()
+    local function beginReverse()
+      if not transitionIsCurrent(thisTransition, "showing") then return end
+      trace("show (Terminal height, %d -> %d%s)", startH, openExact,
+        frozen and " frozen" or "")
+      glide(w, gm, startH, openExact, M.cfg.slide, function()
+        if not transitionIsCurrent(thisTransition, "showing") then return end
+        M.state = "shown"
+        M.openH = openExact
+        thawNow("show done")
+        pcall(function() if w:isVisible() then w:focus() end end)
+        syncShield(w, true)
+      end, "show")
+    end
+    after(frozen and 0.02 or 0, beginReverse)
+    return
+  end
+
   local pre = (M.cfg.freezeSlide ~= false) and (M.cfg.prerender or 0.08) or 0
   if pre > 0 then
     -- Pre-render while still hidden: sharpen the window to its OPEN size so
@@ -1331,8 +1370,10 @@ function M.show()
     w:setFrame({ x = gm.x, y = gm.top, w = gm.w, h = openExact }, 0)
   end
   after(pre, function()
+    if not transitionIsCurrent(thisTransition, "showing") then return end
     local frozen = pre > 0 and freezeNow() or false
     after(frozen and 0.02 or 0, function()
+      if not transitionIsCurrent(thisTransition, "showing") then return end
       -- 1) Park geometry + snap to the target screen in ONE instant write
       --    while the app is hidden: cross-screen moves are never part of the
       --    visible motion (that was the "diagonal slide between monitors").
@@ -1352,6 +1393,7 @@ function M.show()
       trace("show on %s: %d -> %d%s", tostring(scr:name()), floorHere, openExact,
         frozen and " frozen" or "")
       glide(w, gm, floorHere, openExact, M.cfg.slide, function()
+        if not transitionIsCurrent(thisTransition, "showing") then return end
         M.state = "shown"
         M.openH = openExact
         -- the app re-lays-out once at the destination size (its pending
@@ -1365,10 +1407,17 @@ function M.show()
   end)
 end
 
-function M.hide()
+function M.hide(restorePreviousFocus)
   if M.state == "hidden" or M.state == "hiding" then return end
+  restorePreviousFocus = restorePreviousFocus ~= false
+  transitionId = transitionId + 1
+  local thisTransition = transitionId
   local w = findWindow()
-  if not w then M.state = "hidden" return end
+  if not w then
+    M.state, M.openH = "hidden", nil
+    if M.fgz then thawNow("panel missing before hide") end
+    return
+  end
   stopGlide()
   if M.cfg.driver == "kitty" then
     if M.state == "showing" and not w:isVisible() then
@@ -1398,17 +1447,17 @@ function M.hide()
     local hcur = frameH(w) or openH
     local startH = math.max(floor, math.min(openH, math.floor(hcur + 0.5)))
     local function beginSlide()
-      if M.state ~= "hiding" then return end
+      if not transitionIsCurrent(thisTransition, "hiding") then return end
       local liveH = frameH(w) or startH
       liveH = math.max(floor, math.min(openH, math.floor(liveH + 0.5)))
       trace("hide (kitty height, %d -> %d)", liveH, floor)
       glide(w, gm, liveH, floor, M.cfg.slide, function()
-        if M.state ~= "hiding" then return end
+        if not transitionIsCurrent(thisTransition, "hiding") then return end
         local app = w:application()
         local parked = hideAppIfOurs(app, w)
         if parked then hideShield() else syncShield(w) end
         local function finishPark(attempt)
-          if M.state ~= "hiding" then return end
+          if not transitionIsCurrent(thisTransition, "hiding") then return end
           local appHidden = false
           pcall(function() appHidden = app and app:isHidden() end)
           if parked and appHidden then
@@ -1425,7 +1474,7 @@ function M.hide()
           M.openH = nil
           local pw = M.prevWindow
           M.prevWindow = nil
-          if pw then
+          if restorePreviousFocus and pw then
             pcall(function()
               if pw:isVisible() then pw:focus() else pw:application():activate() end
             end)
@@ -1462,7 +1511,9 @@ function M.hide()
   trace("hide on %s: %d -> %d%s", tostring(scr:name()), h0, floor,
     frozen and " frozen" or "")
   after(frozen and 0.02 or 0, function()
+    if not transitionIsCurrent(thisTransition, "hiding") then return end
     glide(w, gm, h0, floor, M.cfg.slide, function()
+      if not transitionIsCurrent(thisTransition, "hiding") then return end
       M.state = "hidden"
       M.openH = nil
       w:setFrame({ x = gm.x, y = gm.top, w = gm.w, h = floor }, 0)
@@ -1470,6 +1521,7 @@ function M.hide()
       -- (readbacks are only trustworthy while the app is up); re-measure if
       -- it drifted, and only then hide the app
       after(0.10, function()
+        if not transitionIsCurrent(thisTransition, "hidden") then return end
         local f = frameH(w)
         local L2 = M.lattice[tostring(scr:id())]
         if f and L2 and math.abs(f - L2.floor) > 3 then
@@ -1484,7 +1536,7 @@ function M.hide()
       end)
       local pw = M.prevWindow
       M.prevWindow = nil
-      if pw then
+      if restorePreviousFocus and pw then
         pcall(function()
           if pw:isVisible() then pw:focus() else pw:application():activate() end
         end)
@@ -1555,7 +1607,63 @@ end
 
 -- ------------------------------------------------------------------ input ---
 local D = hs.eventtap.event.types
-local held, used, heldFlags, scrollAccum = false, false, {}, 0
+local held, used, heldFlags = false, false, {}
+local scrollAccum, scrollSign, lastAction = 0, 0, nil
+local actionSequence, queuedAction = 0, nil
+
+local function sameWindow(a, b)
+  if not a or not b then return false end
+  local oka, aid = pcall(function() return a:id() end)
+  local okb, bid = pcall(function() return b:id() end)
+  return oka and okb and aid ~= nil and aid == bid
+end
+
+local function panelHasFocus()
+  local panel = findWindow()
+  local focused = hs.window.focusedWindow()
+  return sameWindow(panel, focused)
+end
+
+local function cancelQueuedScrollAction()
+  actionSequence = actionSequence + 1
+  queuedAction = nil
+  lastAction = nil
+end
+
+local function scheduleAutoHide()
+  -- Focus changes can arrive just before macOS updates focusedWindow(). Check
+  -- twice so a delayed focus handoff cannot leave the panel parked in front.
+  for _, delay in ipairs({ 0.05, 0.20 }) do
+    after(delay, function()
+      if M.state ~= "shown" and M.state ~= "showing" then return end
+      if not panelHasFocus() then
+        cancelQueuedScrollAction()
+        M.hide(false) -- keep the app the user chose in front
+      end
+    end)
+  end
+end
+
+local function queueScrollAction(action)
+  local targetActive = (action == "show" and
+    (M.state == "showing" or M.state == "shown")) or
+    (action == "hide" and (M.state == "hiding" or M.state == "hidden"))
+  if action == lastAction and (targetActive or queuedAction == action) then return end
+
+  actionSequence = actionSequence + 1
+  local thisAction = actionSequence
+  lastAction, queuedAction = action, action
+  after(0, function()
+    if actionSequence ~= thisAction then return end
+    queuedAction = nil
+    if action == "show" then M.show() else M.hide() end
+    -- A missing panel leaves M.show() in the hidden state while it spawns.
+    -- Permit another same-direction tick in this hold to retry after adoption.
+    if action == "show" and M.state == "hidden" and lastAction == action then
+      lastAction = nil
+    end
+  end)
+end
 
 local function postBacktick()
   local ev = hs.eventtap.event.newKeyEvent(heldFlags, M.cfg.keycode, true)
@@ -1586,7 +1694,7 @@ local tap = hs.eventtap.new({ D.keyDown, D.keyUp, D.scrollWheel, D.tapDisabledBy
       if e:getProperty(hs.eventtap.event.properties.keyboardEventAutorepeat) == 1 then
         return true -- swallow repeats while held
       end
-      held, used, M.fired, scrollAccum = true, false, false, 0
+      held, used, scrollAccum, scrollSign, lastAction = true, false, 0, 0, nil
       heldFlags = { shift = flags.shift or nil }
       -- The user is about to gesture: refresh the target screen now, outside
       -- the tap callback.  Only needed when following the focused window.
@@ -1600,8 +1708,8 @@ local tap = hs.eventtap.new({ D.keyDown, D.keyUp, D.scrollWheel, D.tapDisabledBy
     else
       if not held then return true end
       held = false
-      M.fired = false
       scrollAccum = 0
+      scrollSign, lastAction = 0, nil
       if not used then postBacktick() end
       return true
     end
@@ -1609,28 +1717,32 @@ local tap = hs.eventtap.new({ D.keyDown, D.keyUp, D.scrollWheel, D.tapDisabledBy
   if t == D.scrollWheel then
     if not held then return false end
     used = true
-    -- one hold = one gesture: after the first trigger, swallow the rest of
-    -- the hold (trackpad momentum keeps emitting ticks for up to ~2s, and a
-    -- late tick used to re-trigger the OPPOSITE action and reverse the slide
-    -- in mid-air)
-    if M.fired then return true end
     local idx = hs.eventtap.event.properties
     local pd = e:getProperty(idx.scrollWheelEventPointDeltaAxis1) or 0
     local ld = e:getProperty(idx.scrollWheelEventDeltaAxis1) or 0
     local d = (pd ~= 0) and pd or ld
-    scrollAccum = scrollAccum + d
+    -- Ignore inertial events after fingers leave the trackpad, but accept a
+    -- fresh scroll phase so an intentional opposite-direction gesture can
+    -- reverse the panel before the previous inertia has fully settled.
+    local momentum = e:getProperty(idx.scrollWheelEventMomentumPhase) or 0
+    local phase = e:getProperty(idx.scrollWheelEventScrollPhase) or 0
+    if momentum ~= 0 and phase == 0 then return true end
+    if d == 0 then return true end
+    local sign = d < 0 and -1 or 1
+    if sign ~= scrollSign then scrollAccum = d else scrollAccum = scrollAccum + d end
+    scrollSign = sign
     if math.abs(scrollAccum) < M.cfg.scrollThreshold then return true end
     local now = hs.timer.secondsSinceEpoch()
     local down = (scrollAccum < 0)  -- negative = content scrolls down (natural on trackpads)
     if M.cfg.flip then down = not down end
-    M.fired = true
-    M.lastScroll = { pd = pd, ld = ld, accumulated = scrollAccum, down = down }
+    local action = down and "show" or "hide"
+    M.lastScroll = { pd = pd, ld = ld, accumulated = scrollAccum, down = down, action = action }
     M.gestureAt = now
     -- Run the work outside the tap callback.  The callback must return fast,
     -- and the glide's frames are serviced by the main run loop - which cannot
     -- run while we are still inside a tap callback with a stream of scroll
     -- events queued up behind us.
-    after(0, down and M.show or M.hide)
+    queueScrollAction(action)
     return true -- swallow the scroll so the app underneath does not move
   end
   return false
@@ -1647,7 +1759,7 @@ M.tap = tap
 if M.cfg.autoHideOnBlur then
   local wf = hs.window.filter.new(false):setAppFilter(M.cfg.app, {})
   wf:subscribe(hs.window.filter.windowUnfocused, function(win)
-    if win and isOurs(win) and M.state == "shown" then M.hide() end
+    if win then scheduleAutoHide() end
   end)
   M.wf = wf -- retained: an unreferenced filter stops delivering events
 end
@@ -1663,8 +1775,13 @@ do
   M.wfShield = wfs -- retained, same reason
   -- and once per app activation: a windowFocused/Unfocused pair does not
   -- always fire (activating an app with no windows changes no window's focus)
-  local aw = hs.application.watcher.new(function(_, event)
-    if event == hs.application.watcher.activated then syncSoon() end
+  local aw = hs.application.watcher.new(function(appName, event)
+    if event == hs.application.watcher.activated then
+      syncSoon()
+    elseif event == hs.application.watcher.deactivated then
+      syncSoon()
+      if M.cfg.autoHideOnBlur and appName == M.cfg.app then scheduleAutoHide() end
+    end
   end)
   aw:start()
   M.awShield = aw
@@ -1730,7 +1847,7 @@ function M.debug()
     M.fgz and tostring(M.fgz.pid) or "-")
 end
 
--- hold ` + scroll down, then hold ` + scroll up, using synthetic events.
+-- Hold ` once, scroll down and then up, using synthetic events.
 -- NOTE: the key events must NOT be tagged with MQ -- the tap skips tagged
 -- events (that is how it ignores its own re-posted backtick), so a tagged
 -- press would never register as a hold.
@@ -1740,22 +1857,16 @@ function M.selftest()
     local e = hs.eventtap.event.newKeyEvent({}, M.cfg.keycode, isDown)
     e:post()
   end
-  local function gesture(delta, at)
-    after(at, function()
-      tapKey(true)
-      after(0.05, function()
-        hs.eventtap.event.newScrollEvent({ 0, delta }, {}):post()
-      end)
-      after(0.15, function() tapKey(false) end)
-    end)
-  end
   res[#res + 1] = "start: " .. M.debug()
   M.hide()
-  gesture(-10, 0.9)
-  after(2.0, function() res[#res + 1] = "after gesture-down: " .. M.debug() end)
-  gesture(10, 2.2)
-  after(3.3, function()
-    res[#res + 1] = "after gesture-up: " .. M.debug()
+  after(0.9, function()
+    tapKey(true)
+    after(0.05, function() hs.eventtap.event.newScrollEvent({ 0, -10 }, {}):post() end)
+    after(0.85, function() hs.eventtap.event.newScrollEvent({ 0, 10 }, {}):post() end)
+    after(1.05, function() tapKey(false) end)
+  end)
+  after(2.2, function()
+    res[#res + 1] = "after same-hold down/up: " .. M.debug()
     M.selftestResult = res
     hs.printf("%s", "[handy_terminal] selftest: " .. table.concat(res, " | "))
   end)
