@@ -26,7 +26,9 @@ return {
   kittyBin = "/Applications/HandyKitty.app/Contents/MacOS/kitty",
 
   -- driver "kitty": options for the drop window, on top of your kitty.conf.
-  -- Frameless, no close confirmation, quit when the last window closes.
+  -- Frameless, no close confirmation, quit when the last window closes. The
+  -- module appends resize_debounce_time=0.0 0.0 after this list so the TUI
+  -- repaints during the slide even when this array replaces the defaults.
   -- (The module adds remember_window_size=no + initial_window_width/height
   -- for this driver by itself: the drop window is spawned at its open size so
   -- the command's startup output lands in a full-height grid -- see the
@@ -73,14 +75,15 @@ return {
   -- (Terminal opens your login shell, so your ~/.zshrc PATH applies), and when
   -- the command exits you are left at a shell prompt in the same window.
   --
-  -- USE `hermes --tui` -- the full-screen Ink front-end.  The panel animates
-  -- by RESIZING (the bottom edge unrolls down to open, back up to close), and
-  -- only the Ink TUI survives a resize: it re-lays-out for every size.  The
-  -- classic inline CLI reads the terminal grid once and never re-lays-out for
-  -- a larger one -- after a single shrink/regrow cycle the panel is left
-  -- blank with the composer stranded at the top (measured; Ctrl+L and /redraw
-  -- do not recover it).  In the Ink TUI, Ctrl+C (twice) drops you back at a
-  -- prompt in the same window, and `hermes --tui` starts a fresh one.
+  -- USE `hermes --tui` -- the full-screen Ink front-end. Both drivers animate
+  -- window height. Kitty accepts exact pixel heights and keeps its foreground
+  -- TUI live so text redraws as the panel changes height. Terminal.app moves
+  -- by character rows and can freeze a safely wrapped foreground command
+  -- during the visible resize. The Ink TUI re-lays-out after a resize, while
+  -- the classic inline CLI reads the grid once and can be left blank after a
+  -- shrink/regrow cycle.
+  -- In the Ink TUI, Ctrl+C (twice) drops you back at a prompt in the same
+  -- window, and `hermes --tui` starts a fresh one.
   --
   -- The line below is the recommended form; the two parts are explained under
   -- it.  Simpler alternates:
@@ -106,54 +109,42 @@ return {
   --    later is clean too.  HERMES_HOME / HERMES_REAL_HOME are paths, not
   --    identity, and are kept.
   --
-  -- 2. The `/bin/zsh -c 'hermes --tui; :'` tail is what makes the freeze (see
-  --    freezeSlide) safe.  The module SIGSTOPs the drop's foreground process
-  --    for the visible glide (the terminal driver; the kitty driver animates
-  --    by resize and never freezes); if that process were the login shell's
-  --    own child, the shell would treat the stop as a suspended job, take the
-  --    tty back, and the resumed process would be stopped again (SIGTTOU) on
-  --    its first write -- the drop left on a shell prompt, looking as if the
-  --    agent had quit.  The wrapper gives the shell a child that never stops
-  --    (keep the `; :`: a lone command would let the shell replace the wrapper
-  --    instead of forking it, bringing the trap back).  Without a wrapper the
-  --    module notices and skips the freeze -- no stall, but the glide
-  --    repaints while it slides.
+  -- 2. The `/bin/zsh -c 'hermes --tui; :'` tail makes Terminal's freeze (see
+  --    freezeSlide) safe. Kitty keeps the TUI live during its resize so the
+  --    text redraws with the changing grid. The Terminal module SIGSTOPs the
+  --    foreground process during visible resizing when the process ancestry
+  --    proves that resuming it is safe. If it were the login shell's own
+  --    child, the shell would treat the stop as a suspended job, take the tty
+  --    back, and the resumed process would be stopped again (SIGTTOU) on its
+  --    first write. The wrapper gives the shell a child that never stops
+  --    (keep the `; :`: a lone command would let the shell replace the
+  --    wrapper instead of forking it).
 
-  slide = 0.5,             -- seconds for the motion: the height slide in /
-                           -- out.  The panel's top edge stays under the menu
-                           -- bar and its bottom edge sweeps down to open and
-                           -- back up to close (both drivers).
-  stepInterval = 0.016,    -- glide tick (16 ms = 60 fps; the kitty driver
-                           -- writes one 1-px step per change, Terminal steps
-                           -- its row grid)
+  slide = 0.5,             -- seconds for the panel slide
+  stepInterval = 0.016,    -- glide tick (16 ms = 60 fps)
   maxStep = 0.08,          -- per-frame cap as a fraction of the slide: a
                            -- loaded machine stretches the slide instead of
                            -- collapsing it into a jump
   heightFraction = 0.45,   -- open height as a fraction of the usable screen
   minHeight = 280,         -- px floor for the open height
   maxHeight = 560,         -- px ceiling (0 = no ceiling)
-  collapsedHeight = 24,    -- px height when away.  The kitty driver uses this
-                           -- exactly (kitty lands every height); the terminal
-                           -- driver treats it as a first-run guess -- the real
-                           -- minimum is the app's own: a terminal snaps to
-                           -- whole character rows, so the parked sliver is its
-                           -- true floor (measured once per display while
-                           -- hidden, then exact from there on; ~124-160 px at
+  collapsedHeight = 24,    -- px collapse height for Kitty; fallback floor
+                           -- guess for the Terminal driver's lattice probe.
+                           -- Terminal treats this as a first-run
+                           -- guess; its actual minimum comes from the app,
+                           -- which snaps to whole character rows, so the parked
+                           -- sliver is its true floor (measured once per display
+                           -- while hidden, then exact from there on; ~124-160 px at
                            -- the default Terminal font, re-measured
                            -- automatically if you zoom the font).
   screen = "focused",      -- "focused" | "mouse" | "primary"
   flip = false,            -- swap scroll direction
-  autoHideOnBlur = false,  -- slide away when you click into another app
+  autoHideOnBlur = false,  -- hide when you click into another app
   -- autoHideOnBlur = true,
-  freezeSlide = true,      -- (terminal driver only) SIGSTOP the foreground
-                           -- process for the glide, so the content is a static
-                           -- picture while the window moves (kills the
-                           -- per-row repaint flicker).  Only fires when it can
-                           -- prove the resume is safe; see the wrapper note
-                           -- on `command` above.  The kitty driver never
-                           -- freezes: the Ink front-end re-renders per step
-                           -- cleanly.
-  -- freezeSlide = false,   -- let it repaint while sliding instead
+  freezeSlide = true,      -- Terminal.app only: SIGSTOP the foreground process
+                           -- during visible resizing when safe resume is
+                           -- proven; see the wrapper note on `command` above.
+  -- freezeSlide = false,   -- let Terminal's UI repaint during the glide
 
   -- diagnostics (leave off for daily use)
   frameTrace = false,      -- per-frame write+readback log during glides

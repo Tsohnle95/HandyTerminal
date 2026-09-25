@@ -1,7 +1,7 @@
 -- handy_terminal.lua -- a drop-down terminal for macOS, for Hammerspoon.
 --
---   hold ` + scroll down    -> the terminal slides down from the top edge
---   hold ` + scroll up      -> it slides back up out of view
+--   hold ` + scroll down    -> the panel slides open from the top edge
+--   hold ` + scroll up      -> the panel slides closed to the top edge
 --   tap ` alone             -> types a normal backtick
 --   cmd+alt+`               -> same as the scroll gesture (fallback toggle)
 --
@@ -12,9 +12,10 @@
 -- ---------------------------------------------------------------------------
 -- ARCHITECTURE (v4 -- rebuilt for smoothness; read this before editing)
 --
--- * Motion is a HEIGHT reveal with the top edge pinned below the menu bar.
---   macOS never displays a visible window above the usable-area top, so a
---   translation slide is impossible; the window grows/shrinks instead.
+-- * Both drivers animate height with the top edge pinned.  Kitty cannot move
+--   above the usable screen edge: macOS clamps its y position there, turning
+--   a whole-window slide into a no-op.  Its exact-pixel height animation clips
+--   and reveals the existing terminal contents as the panel moves.
 --
 -- * EVERY frame write is INSTANT: all setFrame calls pass an explicit duration
 --   of 0.  Hammerspoon's default (hs.window.animationDuration = 0.2s) makes
@@ -34,8 +35,7 @@
 --
 -- * Screen changes are SNAPPED, never animated: when the panel opens on a new
 --   monitor the window is moved to the target geometry in one instant write
---   while the app is still hidden (invisible), and the visible glide only
---   ever changes the height.  No diagonal travel, ever.
+--   while the app is still hidden.  Both drivers then glide only height.
 --
 -- * GEOMETRY READBACKS ARE UNTRUSTED (learned the hard way): while the app is
 --   hidden, AX frame reads can come back as (0,0,0,0) or as stale values, and
@@ -54,18 +54,14 @@
 --   for over a second) is swallowed.  Without the latch, a late momentum tick
 --   re-triggers the opposite action and the slide reverses mid-flight.
 --
--- * THE REPL IS FROZEN DURING THE VISIBLE GLIDE (v4.3).  A stepped height
---   glide is a burst of ~20 resizes; the terminal sends the app one SIGWINCH
---   per row change, and a full-screen REPL re-lays-out and repaints on every
---   one -- twenty repaints in half a second is exactly "the input flashes,
---   glitchy".  So the drop's foreground process is SIGSTOPped just before
---   the glide and SIGCONTed after it: during the motion the content is a
---   static picture.  On the open path the buffer is first re-rendered at the
---   OPEN size (hidden, unfrozen) so the reveal floats the real layout in and
---   the resume repaint is a no-op; on the close path the app resumes only
---   after it is hidden again, so its re-layout is never seen.  A freeze older
---   than FREEZE_MAX_AGE is always released: at the top of every show/hide,
---   by the watchdog, and at module load (the freeze is persisted).
+-- * TERMINAL'S FOREGROUND COMMAND IS FROZEN DURING VISIBLE RESIZING (v4.3).
+--   A height glide sends many resize notifications; freezing the safe command
+--   keeps Terminal's rendered buffer static until the window is parked. Kitty
+--   must keep its command live: its TUI needs to redraw with the Kitty grid at
+--   each height, and stopping it leaves blank frames. Kitty restores its full
+--   height while hidden after close. Terminal resumes after parking. A freeze
+--   older than FREEZE_MAX_AGE is released by show/hide, watchdog, and
+--   module-load recovery (the freeze is persisted).
 --
 -- * THE FREEZE MUST NOT STOP THE LOGIN SHELL'S OWN CHILD (v4.4).  Stopping
 --   that process is a trap: the shell sees its own child stop, treats it as
@@ -114,29 +110,17 @@
 --   New Window opened from inside the drop lands in the drop's app, not in
 --   yours.
 --
--- * THE KITTY DRIVER HAS NO LATTICE, NO APPLESCRIPT, NO CHROME (v5.2).  kitty
---   resizes continuously (measured: every requested height lands exactly,
---   down to 1px, with no row snapping), so there is nothing to probe:
---   the lattice is {floor = collapsedHeight, step = 1} and glide frames write
---   exact heights.  The FULL height slide is back for this driver -- the
---   window parks to the sliver again and the reveal unrolls the bottom edge
---   down to open -- because the drop now runs `hermes --tui`, the full-screen
---   Ink front-end, which re-lays-out for every size.  The classic inline CLI
---   cannot do this: it reads the terminal grid once and never re-lays-out for
---   a larger one, and ONE shrink/regrow cycle leaves it destroyed (measured
---   in an isolated clone: ~5 rows of chrome survive, composer stranded at
---   the top, and neither Ctrl+L nor /redraw recovers it) -- so a resize-based
---   drop requires the Ink TUI, full stop.  No freeze is used on this driver:
---   the Ink app re-rendering per step is the correct look.  The window is
---   still spawned born-right (remember_window_size=no + initial_window_* in
---   px) so the command's startup output lands in a full-height grid.  The
---   window is frameless
+-- * THE KITTY DRIVER HAS NO ROW LATTICE, NO APPLESCRIPT, NO CHROME (v5.2).
+--   Kitty accepts exact pixel heights. The live TUI redraws as the panel
+--   animates between collapsed and open height with the top edge pinned. Its
+--   default resize redraw debounce is as long as this glide, so M.spawn forces
+--   it to zero after user kittyOpts. On close it shrinks, hides the app, and
+--   restores full height while hidden. The command stays live during both
+--   visible transitions. The window is frameless
 --   (hide_window_decorations=yes in kittyOpts), so there is no title bar and
 --   the chrome shield never shows.  The spawn is a plain process launch of
---   the clone's binary (no Apple Events, no Automation permission prompt),
---   the command handed to a LOGIN shell as a single argv element (so the
---   quoting in the freeze wrapper survives untouched), and the tty comes
---   from one ps call that walks down from the app's pid to the first
+--   the clone binary (no Apple Events or Automation permission), and the tty
+--   comes from one ps call that walks down from the app pid to the first
 --   descendant owning a pty.
 --
 -- * The app is only ever hidden when every visible window in it is the
@@ -185,8 +169,9 @@ M.cfg = {
   kittyBin = "/Applications/HandyKitty.app/Contents/MacOS/kitty",
   -- driver "kitty": options for the drop window, on top of your own
   -- kitty.conf (which the clone reads, so theme/opacity/blur/font match your
-  -- kitty exactly).  Frameless, no close confirmation, and quit when the last
-  -- window closes -- cmd+w in the drop then ends the drop, like it looks.
+  -- kitty exactly). M.spawn also forces resize_debounce_time=0.0 0.0 after
+  -- this list, so a custom list cannot delay TUI redraw until the glide ends.
+  -- Frameless, no close confirmation, and quit when the last window closes.
   kittyOpts = { "hide_window_decorations=yes", "confirm_os_window_close=0",
                 "update_check_interval=0", "macos_quit_when_last_window_closed=yes" },
   -- every window in the app is the drop's (true for the clone; false for
@@ -224,37 +209,28 @@ M.cfg = {
   heightFraction = 0.45,  -- open height as a fraction of the usable screen height
   minHeight    = 280,     -- px, floor for the open height
   maxHeight    = 560,     -- px, ceiling for the open height (0 = no ceiling)
-  collapsedHeight = 24,   -- px, first-run guess; the real floor is measured
-                          -- (kitty driver: exact by construction -- kitty
-                          -- resizes continuously, so the floor IS this value)
+  collapsedHeight = 24,   -- px collapse height for Kitty; fallback floor
+                           -- guess for Terminal's lattice probe
 
-  -- motion.  Both drivers run the same height reveal -- the top edge stays
-  -- pinned under the menu bar and the bottom edge sweeps down to open, back
-  -- up to close (a drop-down comes DOWN).  v5.1 translated the kitty window
-  -- instead (`travel`); that read backwards.  The resize is safe for the
-  -- kitty driver because the drop runs the full-screen `hermes --tui` Ink
-  -- front-end, which re-lays-out for every size -- the classic inline CLI
-  -- cannot (see the ARCHITECTURE note at the top of this file).
-  slide        = 0.50,    -- seconds for the slide in / out
-  stepInterval = 0.016,   -- glide tick (16ms = 60fps).  Writes are skipped
+  -- motion. Both drivers glide window height; Kitty accepts exact pixels,
+  -- while Terminal.app uses its measured row lattice.
+  slide        = 0.50,    -- seconds for the panel slide in / out
+  stepInterval = 0.016,   -- glide tick (16ms = 60fps).  Terminal writes are skipped
                           -- when the lattice value has not changed, so the
                           -- real write cadence is about one per row step.
-  maxStep      = 0.08,    -- never advance more than this fraction of the slide
+  maxStep      = 0.08,    -- never advance more than this fraction
                           -- in one frame: a loaded machine slows the slide
                           -- instead of collapsing it into a jump.
-  autoHideOnBlur = false, -- slide away when you click into another app
-  freezeSlide  = true,    -- (terminal driver only) SIGSTOP the REPL for the
-                          -- visible glide, so the content is a static picture
-                          -- while the window moves (kills the per-row repaint
-                          -- flicker).  The kitty driver never freezes: the Ink
-                          -- front-end re-renders per step cleanly.
-  prerender    = 0.08,    -- seconds: let the app re-layout at the OPEN size
-                          -- (hidden) before the reveal begins
+  autoHideOnBlur = false, -- hide when you click into another app
+  freezeSlide  = true,    -- Terminal.app only: SIGSTOP the safe foreground
+                          -- command during visible resizing, then resume.
+  prerender    = 0.08,    -- seconds: let the hidden Kitty window settle at its
+                          -- full open size before shrinking and revealing it;
+                          -- Terminal pre-renders its open size before glide.
 
   -- input
   keycode      = 50,      -- ` / ~ on a US layout
-  scrollThreshold = 1,    -- minimum scroll delta to count as a gesture
-  cooldown     = 0.30,    -- seconds; ignore further scrolls during a hold
+  scrollThreshold = 1,    -- minimum accumulated scroll delta per held gesture
   flip         = false,   -- true if down/up feel inverted on your setup
 
   -- which screen the drop lives on: "focused" (the screen of the window you
@@ -423,7 +399,8 @@ local function ensureAppVisible()
 end
 
 -- ------------------------------------------------------- glide freeze (v4.3) --
--- Freeze the drop's foreground process for the duration of the visible glide.
+-- Freeze Terminal's foreground process for its visible glide. Kitty must keep
+-- its command live so the TUI can redraw as its pixel grid changes.
 -- See the ARCHITECTURE note: without it the app repaints once per row change
 -- (the "flashing input").  All of this is async and off the gesture path.
 -- (ps moved to /bin on current macOS -- do not hardcode /usr/bin/ps)
@@ -452,6 +429,14 @@ local function thawStale()
   if M.fgz and (hs.timer.secondsSinceEpoch() - M.fgz.at) > FREEZE_MAX_AGE then
     thawNow("stale")
   end
+end
+
+local function thawSavedFreeze(why)
+  local saved = hs.settings.get(FREEZE_KEY)
+  if type(saved) ~= "table" or not saved.pid then return end
+  pcall(function() hs.settings.set(FREEZE_KEY, nil) end)
+  kill_async("-CONT", saved.pid)
+  trace("thaw %d (%s)", saved.pid, why or "recovery")
 end
 
 -- Find the foreground process on the drop's tty.  The tty is resolved once
@@ -534,7 +519,7 @@ local function resolveFg()
 end
 
 local function freezeNow()
-  if M.cfg.freezeSlide == false then return false end
+  if M.cfg.driver == "kitty" or M.cfg.freezeSlide == false then return false end
   thawStale()
   local pid = fgCache and fgCache.pid
   if not pid then resolveFg() return false end
@@ -596,11 +581,12 @@ end
 -- screen (display scale changes row pixels), refreshed at every park.
 M.lattice = {}
 do
-  -- kitty resizes continuously, so there is no lattice to carry over: loading
-  -- the Terminal one would quantize kitty's glide to 15px steps and park at
-  -- Terminal's 124px floor.  (Switch back to the terminal driver and it is
-  -- re-probed -- visible, once -- as usual.)
-  local ok, saved = M.cfg.driver == "kitty" and false or pcall(function() return hs.settings.get(LATTICE_KEY) end)
+  -- Kitty does not use the Terminal row lattice. Loading it here would add
+  -- irrelevant Terminal row sizes to the Kitty driver's hidden geometry.
+  local ok, saved = false, nil
+  if M.cfg.driver ~= "kitty" then
+    ok, saved = pcall(function() return hs.settings.get(LATTICE_KEY) end)
+  end
   if ok and type(saved) == "table" then
     -- sanity-filter whatever was on disk: a corrupted save (floor=0) must not
     -- survive a reload
@@ -629,14 +615,6 @@ local syncShield
 -- or below the floor cause no visible change; a re-probe is rare (first run,
 -- font change, or a failed sanity check) and at most blips one row.
 local function probeLattice(scr, w)
-  if M.cfg.driver == "kitty" then
-    -- kitty resizes continuously (measured: every height lands exactly, down
-    -- to 1px, with no row snapping), so there is no lattice to discover:
-    -- {floor, step = 1} is exact, the probe -- which briefly shows the app --
-    -- is never needed, and nothing is cached or saved.
-    local f = math.max(1, M.cfg.collapsedHeight or 24)
-    return { floor = f, step = 1, base = f, at = os.time() }
-  end
   local key = scr and scr:id() and tostring(scr:id()) or "?"
   local prev = M.lattice[key]
   local rehide = ensureAppVisible()
@@ -903,10 +881,9 @@ local function watchForNewWindow(tries)
     local gm = geom(M.screen or M.screenHint or screenFor())
     -- Give the window its full size FIRST, while everything is still in plain
     -- sight (the command starts in a full-height grid; spawned one row tall,
-    -- its startup output scrolls away and the reveal shows nothing), measure
-    -- the row lattice while the app is still visible (hidden reads lie), and
-    -- only then hide the app -- the window and all of this become invisible
-    -- from here on, and a pull-down during the settle still works.
+    -- its startup output scrolls away), measure the Terminal row lattice
+    -- while the app is still visible (hidden reads lie), and only then hide
+    -- the app -- the window and all of this become invisible from here on.
     found:setFrame({ x = gm.x, y = gm.top, w = gm.w, h = gm.openH }, 0)
     -- measure the title bar height while the window is VISIBLE (hidden-app AX
     -- frames lie) and let the cover hide the chrome from the very first frame
@@ -916,7 +893,9 @@ local function watchForNewWindow(tries)
     end
     syncShield(found)
     local scr = M.screen or M.screenHint or screenFor()
-    if not latticeFor(scr) then probeLattice(scr, found) end
+    if M.cfg.driver == "terminal" and not latticeFor(scr) then
+      probeLattice(scr, found)
+    end
     hideAppIfOurs(found:application(), found)
     trace("drop terminal is up; settling before parking")
     after(2.0, function()
@@ -924,20 +903,14 @@ local function watchForNewWindow(tries)
         found:setFrame({ x = gm.x, y = gm.top, w = gm.w, h = gm.openH }, 0)
       end
     end)
-    -- Park only after the command has settled: a TUI cold start takes a few
-    -- seconds and it should finish that at full size, not mid-shrink.  The
-    -- lattice is already measured; park to its floor and re-check the floor
-    -- against a fresh (visible) measurement if it does not land.
+    -- Let a TUI cold start settle at full size before parking.  Kitty keeps
+    -- that full-size grid while hidden; Terminal is parked at its measured
+    -- row floor after the command has settled.
     after(6.0, function()
       if M.state ~= "hidden" then return end
       if M.cfg.driver == "kitty" then
-        -- Park the kitty window to the sliver too: the Ink front-end
-        -- re-lays-out for any size, so the shrink is safe even while the
-        -- command settles (the app is hidden, so none of this is visible).
-        local floor = math.max(1, math.floor((M.cfg.collapsedHeight or 24) + 0.5))
-        found:setFrame({ x = gm.x, y = gm.top, w = gm.w, h = floor }, 0)
         if hideAppIfOurs(found:application(), found) then hideShield() end
-        trace("settled; kitty window parked at %dpx", floor)
+        trace("settled; kitty full-size grid stays hidden")
         return
       end
       local L = latticeFor(scr)
@@ -1018,6 +991,11 @@ function M.spawn()
       args[#args + 1] = "-o"
       args[#args + 1] = o
     end
+    -- Kitty defaults the resize redraw debounce to 0.5s on macOS, the same
+    -- length as the panel glide. Append this after user options so the live
+    -- TUI redraws at each resize instead of appearing only when motion ends.
+    args[#args + 1] = "-o"
+    args[#args + 1] = "resize_debounce_time=0.0 0.0"
     -- BORN AT THE DROP'S REAL SIZE.  Two measured facts about the hermes TUI
     -- drive this: (1) it reads the terminal grid once, near startup, and
     -- never re-lays-out for a LARGER grid afterwards (shrinks stick, growth
@@ -1111,6 +1089,14 @@ function M.kill()
     -- Quitting the clone IS the reset: the drop's session goes with it, and
     -- your own kitty is a different app, so nothing of yours is involved.
     trace("quitting the drop kitty")
+    if M.startTimer then
+      pcall(function() M.startTimer:stop() end)
+      keep[M.startTimer] = nil
+      M.startTimer = nil
+    end
+    if M.timer then pcall(function() M.timer:stop() end) M.timer = nil end
+    if M.fgz then thawNow("kill") end
+    M.state, M.openH = "hidden", nil
     pcall(function() hs.settings.set(TTY_KEY, nil) end)
     local app = currentApp()
     if app then
@@ -1159,13 +1145,28 @@ function M.kill()
 end
 
 -- -------------------------------------------------------------- the glide ---
--- Height animation with the top edge pinned.  Every write is INSTANT
--- (duration 0), snapped to the measured row lattice, skipped when unchanged,
+-- Time-based panel geometry glide. Every write is INSTANT (duration 0),
+-- snapped to the Terminal row lattice when present, skipped when unchanged,
 -- and time-based so a loaded machine stretches the slide instead of jumping.
 local smooth = function(t) return t * t * (3 - 2 * t) end
 
 local function stopGlide()
+  if M.startTimer then
+    pcall(function() M.startTimer:stop() end)
+    keep[M.startTimer] = nil
+    M.startTimer = nil
+  end
   if M.timer then pcall(function() M.timer:stop() end) M.timer = nil end
+end
+
+local function deferGlide(d, fn)
+  local t
+  t = after(d, function()
+    if M.startTimer == t then M.startTimer = nil end
+    fn()
+  end)
+  M.startTimer = t
+  return t
 end
 
 local function glide(w, gm, h0, h1, dur, done, tag)
@@ -1193,8 +1194,8 @@ local function glide(w, gm, h0, h1, dur, done, tag)
       if cost > st.costMax then st.costMax = cost end
       st.costSum = st.costSum + cost
       if M.cfg.frameTrace then
-        local f = w:frame()
-        st[#st + 1] = string.format("%.3f w=%d r=%s x=%s y=%s",
+        local f = w and w:frame() or { h = h, x = gm.x, y = gm.top }
+        st[#st + 1] = string.format("%.3f value=%d h=%s x=%s y=%s",
           now - t0, h, f and tostring(f.h) or "?", f and tostring(f.x) or "?", f and tostring(f.y) or "?")
       end
       if written and ((h1 > h0 and h < written) or (h1 < h0 and h > written)) then
@@ -1237,6 +1238,7 @@ M.fired = false             -- one hold = one gesture (set on the first scroll)
 
 function M.show()
   if M.state == "shown" or M.state == "showing" then return end
+  local previousState = M.state
   local w = findWindow()
   if not w then
     M.spawn()
@@ -1247,37 +1249,61 @@ function M.show()
   local focused = hs.window.focusedWindow()
   if focused and not isOurs(focused) then M.prevWindow = focused end
   M.state = "showing"
-  local scr = freshScreen()
+  local scr = (M.cfg.driver == "kitty" and
+               (previousState == "hiding" or previousState == "showing"))
+              and (M.screen or freshScreen()) or freshScreen()
   M.screen = scr
   if M.cfg.driver == "kitty" then
-    -- HEIGHT REVEAL -- the classic drop motion: the top edge stays pinned
-    -- under the menu bar and the bottom edge sweeps DOWN as the height
-    -- grows (a drop-down comes down; a translated top-pinned panel could
-    -- only ever rise into place, which reads backwards).  Safe for this
-    -- driver because the drop runs the full-screen `hermes --tui` Ink
-    -- front-end, which re-lays-out for every size (measured: a 28-step
-    -- shrink/regrow storm leaves it perfect; the classic inline CLI went
-    -- blank after one cycle).  No freeze either -- the app re-rendering
-    -- per step is the correct look here.
     local gm = geom(scr)
-    local h = math.floor(gm.openH + 0.5)
+    local openH = math.floor(gm.openH + 0.5)
     local floor = math.max(1, math.floor((M.cfg.collapsedHeight or 24) + 0.5))
-    gm.lat, gm.collapsedH = { floor = floor, step = 1 }, floor
-    -- the park left the window at the floor (invisible -- the app is
-    -- hidden): unhide it there, re-assert the floor while visible (hidden
-    -- writes normally land, but focus() lands a beat later and one extra
-    -- instant write is free), then glide the height up
-    w:setFrame({ x = gm.x, y = gm.top, w = gm.w, h = floor }, 0)
-    w:application():unhide()
-    w:raise()
-    w:focus()
-    w:setFrame({ x = gm.x, y = gm.top, w = gm.w, h = floor }, 0)
-    M.openH = gm.openH
-    trace("show (kitty, height glide %d -> %d)", floor, h)
-    glide(w, gm, floor, h, M.cfg.slide, function()
+    gm.openH, gm.collapsedH = openH, floor
+    gm.lat = { floor = floor, step = 1 } -- Kitty accepts exact pixel heights.
+    M.openH = openH
+    thawStale()
+    -- An interrupted transition from a prior module version may have left the
+    -- TUI stopped. Kitty must repaint through each grid resize, so release it
+    -- before either starting or reversing a visible transition.
+    if M.fgz then thawNow("kitty live resize") end
+    thawSavedFreeze("kitty live resize")
+
+    local function finishShow()
+      if M.state ~= "showing" then return end
       M.state = "shown"
+      M.openH = openH
+      thawNow("show done")
       pcall(function() if w:isVisible() then w:focus() end end)
-    end, "show")
+    end
+
+    if w:isVisible() then
+      -- Reversing a close starts at the current visible height, while Kitty's
+      -- live TUI redraws with each grid resize.
+      local function beginSlide()
+        if M.state ~= "showing" then return end
+        local startH = frameH(w) or floor
+        startH = math.max(floor, math.min(openH, math.floor(startH + 0.5)))
+        trace("show (kitty height, %d -> %d)", startH, openH)
+        glide(w, gm, startH, openH, M.cfg.slide, finishShow, "kitty show")
+      end
+      beginSlide()
+      return
+    end
+
+    -- A hidden Kitty window remains at full size between uses so its command
+    -- can run normally. Let it settle at the target screen's open dimensions,
+    -- then shrink and reveal it while its TUI handles the changing grid.
+    w:setFrame({ x = gm.x, y = gm.top, w = gm.w, h = openH }, 0)
+    deferGlide(math.max(0, M.cfg.prerender or 0), function()
+      if M.state ~= "showing" then return end
+      w:setFrame({ x = gm.x, y = gm.top, w = gm.w, h = floor }, 0)
+      w:application():unhide()
+      w:setFrame({ x = gm.x, y = gm.top, w = gm.w, h = floor }, 0)
+      w:raise()
+      w:focus()
+      w:setFrame({ x = gm.x, y = gm.top, w = gm.w, h = floor }, 0)
+      trace("show (kitty height, %d -> %d)", floor, openH)
+      glide(w, gm, floor, openH, M.cfg.slide, finishShow, "kitty show")
+    end)
     return
   end
   local gm = geom(scr)
@@ -1345,33 +1371,70 @@ function M.hide()
   if not w then M.state = "hidden" return end
   stopGlide()
   if M.cfg.driver == "kitty" then
-    -- HEIGHT RETRACT (mirror of M.show): the height glides back down to the
-    -- sliver -- the bottom edge sweeping up -- and the app hides once nothing
-    -- can be seen.  No freeze: the Ink front-end re-renders per step cleanly
-    -- (see the measured notes in M.show).
+    if M.state == "showing" and not w:isVisible() then
+      -- The user reversed the gesture during the hidden pre-render delay.
+      -- Cancel before unhide; if the command was already stopped, release it.
+      M.state, M.openH, M.prevWindow = "hidden", nil, nil
+      if M.fgz then thawNow("show cancelled") end
+      trace("cancel pending kitty show")
+      return
+    end
+    if not w:isVisible() then
+      M.state, M.openH = "hidden", nil
+      if M.fgz then thawNow("already hidden") end
+      return
+    end
     local scr = M.screen or M.screenHint or screenFor()
     local gm = geom(scr)
     local floor = math.max(1, math.floor((M.cfg.collapsedHeight or 24) + 0.5))
-    gm.lat, gm.collapsedH = { floor = floor, step = 1 }, floor
-    -- a validated live readback, but never lower than the last known-good
-    -- open height (a stale readback of the parked sliver while the panel is
-    -- really open would make the glide a no-op and the close a teleport)
-    local h0 = math.max(frameH(w) or 0, M.openH or 0, floor)
+    local openH = math.floor((M.openH or gm.openH) + 0.5)
+    gm.openH, gm.collapsedH = openH, floor
+    gm.lat = { floor = floor, step = 1 }
     M.state = "hiding"
-    trace("hide (kitty, height glide %d -> %d)", h0, floor)
-    glide(w, gm, h0, floor, M.cfg.slide, function()
-      M.state = "hidden"
-      M.openH = nil
-      w:setFrame({ x = gm.x, y = gm.top, w = gm.w, h = floor }, 0)
-      if hideAppIfOurs(w:application(), w) then hideShield() else syncShield(w) end
-      local pw = M.prevWindow
-      M.prevWindow = nil
-      if pw then
-        pcall(function()
-          if pw:isVisible() then pw:focus() else pw:application():activate() end
-        end)
-      end
-    end, "hide")
+    M.screen = scr
+    thawStale()
+    if M.fgz then thawNow("kitty live resize") end
+    thawSavedFreeze("kitty live resize")
+    local hcur = frameH(w) or openH
+    local startH = math.max(floor, math.min(openH, math.floor(hcur + 0.5)))
+    local function beginSlide()
+      if M.state ~= "hiding" then return end
+      local liveH = frameH(w) or startH
+      liveH = math.max(floor, math.min(openH, math.floor(liveH + 0.5)))
+      trace("hide (kitty height, %d -> %d)", liveH, floor)
+      glide(w, gm, liveH, floor, M.cfg.slide, function()
+        if M.state ~= "hiding" then return end
+        local app = w:application()
+        local parked = hideAppIfOurs(app, w)
+        if parked then hideShield() else syncShield(w) end
+        local function finishPark(attempt)
+          if M.state ~= "hiding" then return end
+          local appHidden = false
+          pcall(function() appHidden = app and app:isHidden() end)
+          if parked and appHidden then
+            -- Kitty's TUI must resume at its open grid size, not the collapsed
+            -- row count. Wait until the app is hidden before restoring it.
+            w:setFrame({ x = gm.x, y = gm.top, w = gm.w, h = openH }, 0)
+          elseif parked and attempt < 5 then
+            hideAppIfOurs(app, w)
+            deferGlide(0.05, function() finishPark(attempt + 1) end)
+            return
+          end
+          thawNow("hide done")
+          M.state = "hidden"
+          M.openH = nil
+          local pw = M.prevWindow
+          M.prevWindow = nil
+          if pw then
+            pcall(function()
+              if pw:isVisible() then pw:focus() else pw:application():activate() end
+            end)
+          end
+        end
+        deferGlide(0.05, function() finishPark(1) end)
+      end, "kitty hide")
+    end
+    beginSlide()
     return
   end
   -- always use the screen we were shown on: once the window is parked the app
@@ -1453,20 +1516,17 @@ local function watchdog()
     return
   end
   if M.cfg.driver == "kitty" then
-    -- The park is the app-hide plus a sliver-height frame: hold the floor
-    -- here so an interrupted glide cannot leave the window half-open
-    -- (invisible either way -- the app is hidden -- but the next reveal
-    -- starts from a known place).  The Ink front-end re-lays-out for any
-    -- size, so the shrink is safe (see M.show).
-    if hideAppIfOurs(w:application(), w) then hideShield() else syncShield(w) end
-    local floor = math.max(1, math.floor((M.cfg.collapsedHeight or 24) + 0.5))
-    local f = w:frame()
-    local h = (f and type(f.h) == "number" and f.h) or nil
-    if (not h) or h < minPlausibleH() or math.abs(h - floor) > 2 then
-      local scr = M.screen or M.screenHint
-      local gm = scr and geom(scr) or nil
-      w:setFrame({ x = (gm and gm.x) or 0, y = (gm and gm.top) or 30,
-                   w = (gm and gm.w) or 1920, h = floor }, 0)
+    -- Keep Kitty's live grid at its full open size between gestures. The
+    -- visible transition alone uses the collapsed height.
+    local parked = hideAppIfOurs(w:application(), w)
+    if parked then
+      hideShield()
+      local scr = M.screenHint or screenFor()
+      local gm = geom(scr)
+      local openH = math.floor(gm.openH + 0.5)
+      w:setFrame({ x = gm.x, y = gm.top, w = gm.w, h = openH }, 0)
+    else
+      syncShield(w)
     end
     resolveFg()
     return
@@ -1495,7 +1555,7 @@ end
 
 -- ------------------------------------------------------------------ input ---
 local D = hs.eventtap.event.types
-local held, used, heldFlags, lastAction = false, false, {}, 0
+local held, used, heldFlags, scrollAccum = false, false, {}, 0
 
 local function postBacktick()
   local ev = hs.eventtap.event.newKeyEvent(heldFlags, M.cfg.keycode, true)
@@ -1526,7 +1586,7 @@ local tap = hs.eventtap.new({ D.keyDown, D.keyUp, D.scrollWheel, D.tapDisabledBy
       if e:getProperty(hs.eventtap.event.properties.keyboardEventAutorepeat) == 1 then
         return true -- swallow repeats while held
       end
-      held, used, M.fired = true, false, false
+      held, used, M.fired, scrollAccum = true, false, false, 0
       heldFlags = { shift = flags.shift or nil }
       -- The user is about to gesture: refresh the target screen now, outside
       -- the tap callback.  Only needed when following the focused window.
@@ -1541,6 +1601,7 @@ local tap = hs.eventtap.new({ D.keyDown, D.keyUp, D.scrollWheel, D.tapDisabledBy
       if not held then return true end
       held = false
       M.fired = false
+      scrollAccum = 0
       if not used then postBacktick() end
       return true
     end
@@ -1553,18 +1614,17 @@ local tap = hs.eventtap.new({ D.keyDown, D.keyUp, D.scrollWheel, D.tapDisabledBy
     -- late tick used to re-trigger the OPPOSITE action and reverse the slide
     -- in mid-air)
     if M.fired then return true end
-    local now = hs.timer.secondsSinceEpoch()
-    if now - lastAction < M.cfg.cooldown then return true end
     local idx = hs.eventtap.event.properties
     local pd = e:getProperty(idx.scrollWheelEventPointDeltaAxis1) or 0
     local ld = e:getProperty(idx.scrollWheelEventDeltaAxis1) or 0
     local d = (pd ~= 0) and pd or ld
-    if math.abs(d) < M.cfg.scrollThreshold then return true end
-    local down = (d < 0)  -- negative = content scrolls down (natural on trackpads)
+    scrollAccum = scrollAccum + d
+    if math.abs(scrollAccum) < M.cfg.scrollThreshold then return true end
+    local now = hs.timer.secondsSinceEpoch()
+    local down = (scrollAccum < 0)  -- negative = content scrolls down (natural on trackpads)
     if M.cfg.flip then down = not down end
-    lastAction = now
     M.fired = true
-    M.lastScroll = { pd = pd, ld = ld, down = down }
+    M.lastScroll = { pd = pd, ld = ld, accumulated = scrollAccum, down = down }
     M.gestureAt = now
     -- Run the work outside the tap callback.  The callback must return fast,
     -- and the glide's frames are serviced by the main run loop - which cannot
@@ -1622,9 +1682,7 @@ end)
 -- release any freeze a previous reload (or a crash) left behind, then cache
 -- the drop's tty + foreground pid while things are idle
 after(1.5, function()
-  local old = hs.settings.get(FREEZE_KEY)
-  if type(old) == "table" and old.pid then kill_async("-CONT", old.pid) end
-  pcall(function() hs.settings.set(FREEZE_KEY, nil) end)
+  thawSavedFreeze("module load")
   resolveFg()
 end)
 
