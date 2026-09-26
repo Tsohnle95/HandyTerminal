@@ -27,8 +27,9 @@ return {
 
   -- driver "kitty": options for the drop window, on top of your kitty.conf.
   -- Frameless, no close confirmation, quit when the last window closes. The
-  -- module appends resize_debounce_time=0.0 0.0 after this list so the TUI
-  -- repaints during the slide even when this array replaces the defaults.
+  -- module appends its centered numbered tab strip (labeled by the final
+  -- working-directory name) and resize_debounce_time so panel behavior
+  -- stays in place when this array replaces the defaults.
   -- (The module adds remember_window_size=no + initial_window_width/height
   -- for this driver by itself: the drop window is spawned at its open size so
   -- the command's startup output lands in a full-height grid -- see the

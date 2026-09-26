@@ -168,8 +168,9 @@ M.cfg = {
   kittyBin = "/Applications/HandyKitty.app/Contents/MacOS/kitty",
   -- driver "kitty": options for the drop window, on top of your own
   -- kitty.conf (which the clone reads, so theme/opacity/blur/font match your
-  -- kitty exactly). M.spawn also forces resize_debounce_time=0.0 0.0 after
-  -- this list, so a custom list cannot delay TUI redraw until the glide ends.
+  -- kitty exactly). M.spawn also forces the centered, numbered tab strip and
+  -- resize_debounce_time after this list so custom options cannot override
+  -- either behavior.
   -- Frameless, no close confirmation, and quit when the last window closes.
   kittyOpts = { "hide_window_decorations=yes", "confirm_os_window_close=0",
                 "update_check_interval=0", "macos_quit_when_last_window_closed=yes" },
@@ -987,6 +988,32 @@ function M.spawn()
     end
     local args = { "--detach" }
     for _, o in ipairs(M.cfg.kittyOpts or {}) do
+      args[#args + 1] = "-o"
+      args[#args + 1] = o
+    end
+    -- Keep Kitty sessions discoverable in the panel. The labels use Kitty's
+    -- inherited terminal font; tab_bar_background=none makes the bar follow
+    -- the terminal background. Show only the final working-directory name:
+    -- full paths can fill the bar and leave no room for center alignment.
+    -- The app-controlled title can include model names and long text.
+    -- Kitty still uses theme-configured active/inactive tab-cell backgrounds,
+    -- while these overrides pin layout and label foregrounds. Append after
+    -- kittyOpts so the bar cannot be hidden or repositioned by user config.
+    for _, o in ipairs({
+      "tab_bar_edge=top",
+      "tab_bar_align=center",
+      "tab_bar_style=fade",
+      "tab_bar_min_tabs=2",
+      "tab_bar_background=none",
+      "tab_title_template={index} /{tab.active_wd.rstrip('/').rsplit('/', 1)[-1]}",
+      "tab_title_max_length=20",
+      -- Ignore a user-defined active-only template (which may add the model).
+      "active_tab_title_template=none",
+      "active_tab_foreground=#edf3f6",
+      "active_tab_font_style=normal",
+      "inactive_tab_foreground=#82929e",
+      "inactive_tab_font_style=normal",
+    }) do
       args[#args + 1] = "-o"
       args[#args + 1] = o
     end
