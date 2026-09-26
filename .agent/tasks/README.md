@@ -9,3 +9,5 @@ Lifecycle: `DRAFT → REVIEWED → ACTIVE → COMPLETE → DELETE`.
 - Keep status, useful checkpoints, next action, and blockers current. Link canonical docs/source/tests instead of copying them.
 - A completed file is temporary: move genuine remaining work to the backlog and delete the completed task file after final review. Git preserves completed implementation history.
 - A fresh agent should recover from root/scoped instructions, this index, the active task, relevant canonical docs, current source/tests, and meaningful Git checkpoints without conversation history.
+
+Active: [Kitty panel tab labels and resize redraw](kitty-panel-redraw.md) (DRAFT; short labels are live, resize redraw remains unresolved).
