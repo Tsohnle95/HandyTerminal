@@ -17,6 +17,20 @@ SKIP_PARTS = {
 errors = []
 source_text = SOURCE.read_text()
 
+# A fresh HandyKitty process must keep HandyTerminal's centered built-in tab
+# bar even when the shared kitty.conf selects a custom renderer.
+spawn_match = re.search(r"function M\.spawn\(\)(.*?)\nfunction M\.kill\(\)", source_text, re.S)
+tab_options_match = re.search(
+    r"for _, o in ipairs\(\{(.*?)\}\) do", spawn_match.group(1), re.S
+) if spawn_match else None
+if not tab_options_match:
+    errors.append("handy_terminal.lua: cannot locate Kitty tab-bar launch options")
+else:
+    tab_options = tab_options_match.group(1)
+    for option in ("tab_bar_edge=top", "tab_bar_align=center", "tab_bar_style=fade", "tab_bar_min_tabs=1"):
+        if f'"{option}"' not in tab_options:
+            errors.append(f"handy_terminal.lua: Kitty tab-bar options must include {option!r}")
+
 
 def slug(text):
     text = re.sub(r"<[^>]*>", "", text)

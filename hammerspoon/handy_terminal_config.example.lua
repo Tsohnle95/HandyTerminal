@@ -27,9 +27,9 @@ return {
 
   -- driver "kitty": options for the drop window, on top of your kitty.conf.
   -- Frameless, no close confirmation, quit when the last window closes. The
-  -- module supplies numbered path labels and Cmd+1-9 shortcuts, keeps the bar
-  -- at the top and visible for one tab, and disables resize debounce. The bar
-  -- renderer is inherited from kitty.conf, so custom tab_bar.py panels survive.
+  -- module supplies numbered path labels and Cmd+1-9 shortcuts, and forces its
+  -- own centered fade tab bar, visible with one tab. This override applies only
+  -- to HandyKitty; your regular kitty keeps the renderer from kitty.conf.
   -- (The module adds remember_window_size=no + initial_window_width/height
   -- for this driver by itself: the drop window is spawned at its open size so
   -- the command's startup output lands in a full-height grid -- see the

@@ -169,9 +169,8 @@ M.cfg = {
   -- driver "kitty": options for the drop window, on top of your own
   -- kitty.conf (which the clone reads, so theme/opacity/blur/font match your
   -- kitty exactly). M.spawn adds numbered path titles and Cmd+1-9 tab
-  -- navigation, keeps the bar at the top and visible with one tab, and
-  -- disables resize debounce. It preserves tab_bar_style from kitty.conf so
-  -- custom tab_bar.py renderers (and their extra panels) remain active.
+  -- navigation, keeps HandyTerminal's centered fade bar visible with one tab,
+  -- and disables resize debounce. Its bar-style override is clone-only.
   -- Frameless, no close confirmation, and quit when the last window closes.
   kittyOpts = { "hide_window_decorations=yes", "confirm_os_window_close=0",
                 "update_check_interval=0", "macos_quit_when_last_window_closed=yes" },
@@ -1010,12 +1009,13 @@ function M.spawn()
     -- the terminal background. Show only the final working-directory name:
     -- full paths can fill the bar and leave no room for center alignment.
     -- The app-controlled title can include model names and long text.
-    -- Preserve tab_bar_style from kitty.conf: a custom style loads the user's
-    -- tab_bar.py and may draw extra header panels. Keep it top-aligned and
-    -- visible even with a single tab; the labels remain HandyTerminal-specific.
+    -- Keep HandyTerminal's centered labels stable on every fresh launch even
+    -- when kitty.conf selects a custom renderer. These overrides affect only
+    -- the HandyKitty clone, not the user's regular Kitty configuration.
     for _, o in ipairs({
       "tab_bar_edge=top",
       "tab_bar_align=center",
+      "tab_bar_style=fade",
       "tab_bar_min_tabs=1",
       "tab_bar_background=none",
       "tab_title_template={index} /{tab.active_wd.rstrip('/').rsplit('/', 1)[-1]}",
