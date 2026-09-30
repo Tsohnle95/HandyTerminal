@@ -168,9 +168,10 @@ M.cfg = {
   kittyBin = "/Applications/HandyKitty.app/Contents/MacOS/kitty",
   -- driver "kitty": options for the drop window, on top of your own
   -- kitty.conf (which the clone reads, so theme/opacity/blur/font match your
-  -- kitty exactly). M.spawn also forces the centered, numbered tab strip and
-  -- resize_debounce_time after this list so custom options cannot override
-  -- either behavior.
+  -- kitty exactly). M.spawn adds numbered path titles and Cmd+1-9 tab
+  -- navigation, keeps the bar at the top and visible with one tab, and
+  -- disables resize debounce. It preserves tab_bar_style from kitty.conf so
+  -- custom tab_bar.py renderers (and their extra panels) remain active.
   -- Frameless, no close confirmation, and quit when the last window closes.
   kittyOpts = { "hide_window_decorations=yes", "confirm_os_window_close=0",
                 "update_check_interval=0", "macos_quit_when_last_window_closed=yes" },
@@ -188,6 +189,8 @@ M.cfg = {
   -- It runs in the window's LOGIN shell, so the PATH from ~/.zshrc applies,
   -- and when the command exits you are left at a shell prompt in the window.
   command = "hermes",
+  -- Start the shell here instead of inheriting Hammerspoon's working directory.
+  workingDirectory = os.getenv("HOME") or "/",
 
   -- driver "terminal": the Terminal.app profile the drop window is switched
   -- to right after it is created ("" leaves Terminal's default profile
@@ -946,6 +949,17 @@ function M.spawn()
   local okstyle, style = pcall(function() return hs.host.interfaceStyle and hs.host.interfaceStyle() end)
   M.darkUI = okstyle and (tostring(style) == "Dark")
   local cmd = (M.cfg.command and M.cfg.command ~= "") and M.cfg.command or "true"
+  local home = os.getenv("HOME") or "/"
+  local workingDirectory = M.cfg.workingDirectory
+  local function isDirectory(path)
+    if type(path) ~= "string" or path == "" then return false end
+    local ok, attrs = pcall(hs.fs.attributes, path)
+    return ok and attrs and attrs.mode == "directory"
+  end
+  if not isDirectory(workingDirectory) then
+    trace("working directory unavailable (%s); falling back to home", tostring(workingDirectory))
+    workingDirectory = isDirectory(home) and home or "/"
+  end
   -- Record which windows already exist: the newborn is adopted by id, which
   -- works even if the custom title never lands on it.
   spawnBefore = {}
@@ -986,7 +1000,7 @@ function M.spawn()
         cmd = cmd .. "; exec /bin/zsh -li"
       end
     end
-    local args = { "--detach" }
+    local args = { "--detach", "--directory", workingDirectory }
     for _, o in ipairs(M.cfg.kittyOpts or {}) do
       args[#args + 1] = "-o"
       args[#args + 1] = o
@@ -996,14 +1010,13 @@ function M.spawn()
     -- the terminal background. Show only the final working-directory name:
     -- full paths can fill the bar and leave no room for center alignment.
     -- The app-controlled title can include model names and long text.
-    -- Kitty still uses theme-configured active/inactive tab-cell backgrounds,
-    -- while these overrides pin layout and label foregrounds. Append after
-    -- kittyOpts so the bar cannot be hidden or repositioned by user config.
+    -- Preserve tab_bar_style from kitty.conf: a custom style loads the user's
+    -- tab_bar.py and may draw extra header panels. Keep it top-aligned and
+    -- visible even with a single tab; the labels remain HandyTerminal-specific.
     for _, o in ipairs({
       "tab_bar_edge=top",
       "tab_bar_align=center",
-      "tab_bar_style=fade",
-      "tab_bar_min_tabs=2",
+      "tab_bar_min_tabs=1",
       "tab_bar_background=none",
       "tab_title_template={index} /{tab.active_wd.rstrip('/').rsplit('/', 1)[-1]}",
       "tab_title_max_length=20",
@@ -1016,6 +1029,12 @@ function M.spawn()
     }) do
       args[#args + 1] = "-o"
       args[#args + 1] = o
+    end
+    -- Kitty handles focused-window shortcuts itself. The event tap below only
+    -- forwards a shortcut when the visible panel is hovered but not focused.
+    for i = 1, 9 do
+      args[#args + 1] = "-o"
+      args[#args + 1] = "map cmd+" .. i .. " goto_tab " .. i
     end
     -- Kitty defaults the resize redraw debounce to 0.5s on macOS, the same
     -- length as the panel glide. Append this after user options so the live
@@ -1064,6 +1083,7 @@ function M.spawn()
     return
   end
   local cmd = (M.cfg.command and M.cfg.command ~= "") and M.cfg.command or "true"
+  cmd = "cd '" .. workingDirectory:gsub("'", "'\\''") .. "' && " .. cmd
   -- AppleScript: open a Terminal window, run the command in its shell, and
   -- tag the window with a stable custom title so the module finds it again.
   -- The tab is switched to M.cfg.profile (if set) in the same pass, so the
@@ -1651,6 +1671,56 @@ local function panelHasFocus()
   return sameWindow(panel, focused)
 end
 
+local kittyTabKeys = {}
+for i = 1, 9 do
+  local code = hs.keycodes.map[tostring(i)]
+  if code then kittyTabKeys[code] = i end
+end
+local capturedTabKeys = {}
+
+local function panelUnderPointer(panel)
+  -- Hit-test the topmost AX window, not just the panel frame: another app can
+  -- cover an open panel when autoHideOnBlur is disabled. Fail open if AX is
+  -- unavailable so Cmd+digits keep working in the focused app.
+  local ok, hovered = pcall(function()
+    local element = hs.axuielement.systemElementAtPosition(hs.mouse.absolutePosition())
+    if not element then return nil end
+    local window = element:attributeValue("AXRole") == "AXWindow" and element
+                   or element:attributeValue("AXWindow")
+    return window and window:asHSWindow()
+  end)
+  return ok and sameWindow(hovered, panel)
+end
+
+local function hoveredKittyPanel()
+  local ok, panel = pcall(function()
+    local w = findWindow()
+    if w and w:isVisible() and not sameWindow(w, hs.window.focusedWindow())
+      and panelUnderPointer(w) then return w end
+  end)
+  return ok and panel or nil
+end
+
+local function focusHoveredTab(panel, code)
+  after(0, function()
+    if M.cfg.driver ~= "kitty" or M.state ~= "shown"
+      or not sameWindow(findWindow(), panel) then return end
+    if not pcall(function() panel:focus() end) then return end
+    after(0.05, function()
+      if M.cfg.driver ~= "kitty" or M.state ~= "shown"
+        or not sameWindow(findWindow(), panel)
+        or not sameWindow(hs.window.focusedWindow(), panel) then return end
+      local app = panel:application()
+      if not app then return end
+      for _, down in ipairs({ true, false }) do
+        local key = hs.eventtap.event.newKeyEvent({ "cmd" }, code, down)
+        key:setProperty(hs.eventtap.event.properties.eventSourceUserData, MQ)
+        key:post(app)
+      end
+    end)
+  end)
+end
+
 local function cancelQueuedScrollAction()
   actionSequence = actionSequence + 1
   queuedAction = nil
@@ -1709,12 +1779,34 @@ end
 local tap = hs.eventtap.new({ D.keyDown, D.keyUp, D.scrollWheel, D.tapDisabledByTimeout }, function(e)
   local t = e:getType()
   if t == D.tapDisabledByTimeout then
+    capturedTabKeys = {} -- key-up may have been lost while the tap was down
     tap:start()
     return false
   end
   if t == D.keyDown or t == D.keyUp then
-    if e:getKeyCode() ~= M.cfg.keycode then return false end
+    local code = e:getKeyCode()
+    if code ~= M.cfg.keycode and not kittyTabKeys[code] then return false end
     if isOurs2(e) then return false end
+    if M.cfg.driver == "kitty" and kittyTabKeys[code] then
+      if t == D.keyUp and capturedTabKeys[code] then
+        capturedTabKeys[code] = nil
+        return true
+      end
+      if t == D.keyDown then
+        if capturedTabKeys[code] then return true end -- swallow repeats
+        local flags = e:getFlags()
+        if flags.cmd and not (flags.shift or flags.alt or flags.ctrl or flags.fn)
+          and M.state == "shown" then
+          local panel = hoveredKittyPanel()
+          if panel then
+            capturedTabKeys[code] = true
+            focusHoveredTab(panel, code) -- never focus/post inside the tap
+            return true
+          end
+        end
+      end
+    end
+    if code ~= M.cfg.keycode then return false end
     local flags = e:getFlags()
     if flags.cmd or flags.ctrl or flags.alt or flags.fn then return false end
     if t == D.keyDown then
@@ -1778,7 +1870,10 @@ tap:start()
 
 -- re-arm the tap if the system disables it
 every(5, function()
-  if not tap:isEnabled() then tap:start() end
+  if not tap:isEnabled() then
+    capturedTabKeys = {}
+    tap:start()
+  end
 end)
 M.tap = tap
 

@@ -27,9 +27,9 @@ return {
 
   -- driver "kitty": options for the drop window, on top of your kitty.conf.
   -- Frameless, no close confirmation, quit when the last window closes. The
-  -- module appends its centered numbered tab strip (labeled by the final
-  -- working-directory name) and resize_debounce_time so panel behavior
-  -- stays in place when this array replaces the defaults.
+  -- module supplies numbered path labels and Cmd+1-9 shortcuts, keeps the bar
+  -- at the top and visible for one tab, and disables resize debounce. The bar
+  -- renderer is inherited from kitty.conf, so custom tab_bar.py panels survive.
   -- (The module adds remember_window_size=no + initial_window_width/height
   -- for this driver by itself: the drop window is spawned at its open size so
   -- the command's startup output lands in a full-height grid -- see the
@@ -96,6 +96,10 @@ return {
   -- Don't wrap the fragment as `zsh -lic '...'` -- that sources your shell rc
   -- twice and shows duplicate startup output.
   command = "for __v in ${(k)parameters}; do case $__v in HERMES_HOME|HERMES_REAL_HOME) ;; HERMES_*|_HERMES_*|AI_AGENT) unset $__v ;; esac; done; /bin/zsh -c 'hermes --tui; :'",
+
+  -- Start in your home directory, never the directory Hammerspoon launched from.
+  -- Change this to another existing directory if you want a different start path.
+  workingDirectory = os.getenv("HOME") or "/",
   --
   -- 1. The prologue scrubs every HERMES_* identity variable this window
   --    inherited (an app launched from a Hermes desktop session exports its

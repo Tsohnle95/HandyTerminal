@@ -5,7 +5,7 @@ Mode: PROJECT
 
 ## Goal and acceptance
 
-- Numbered Kitty tabs show only the final working-directory name (for example `1 /orbit`), centered as a group without model text.
+- Numbered Kitty tabs show only the final working-directory name (for example `1 /orbit`), without model text; the selected renderer controls their layout and can include custom header panels.
 - Terminal content and the tab strip stay visible during the panel glide; show/hide, focus restoration, session persistence, screen selection, and Terminal.app behavior remain intact.
 
 ## Canonical context
@@ -18,13 +18,14 @@ Mode: PROJECT
 
 - Hammerspoon reload re-adopts a live Kitty window; changed spawn arguments do not update that window. Avoid ending the user's shell/TUI session or changing their shared `~/.config/kitty` files.
 - Kitty driver spawns at full height and shrinks/grows the visible window with the top pinned. `resize_debounce_time=0.0 0.0` is appended after custom `kittyOpts`; Terminal.app has a separate geometry/freeze contract.
-- The user's shared Kitty config uses a custom tab-bar renderer; HandyTerminal appends `tab_bar_style=fade` and `tab_bar_align=center` after custom options. Don't edit the shared renderer for a panel-only fix.
+- The user's shared Kitty config uses a custom tab-bar renderer; HandyTerminal preserves its `tab_bar_style`, keeps `tab_bar_min_tabs=1`, and sets `tab_bar_align=center`. Don't edit the shared renderer for a panel-only fix.
 
 ## Phases and checkpoints
 
 | Phase | Status | Validation | Checkpoint / next action |
 |---|---|---|---|
 | Short, centered path labels | committed | Local Kitty-template evaluation; live tab-only capture centered three labels; static gate passed | `602a1fa`; installed module updated; live HandyKitty received targeted `kitten @ load-config` overrides without restarting. |
+| Preserve custom top-bar renderer | implemented; live application pending | Repo and installed module preserve `tab_bar_style`, set `tab_bar_min_tabs=1`, and retain Cmd+1–9 mappings | Reload Hammerspoon, then recreate HandyKitty when ending the current shell/TUI is safe. |
 | Diagnose resize-time blanking | active | Captured only top 20px of live window: labels appeared while opening and at rest, but vanished intermittently during resizing; user also reports terminal content vanishing | Investigate Kitty rendering/geometry without guessing at unrelated user config. Controlled experiments with 48px collapsed height and slower frame writes did not establish a fix; all runtime tuning was restored. |
 | Durable, safe repair | pending | Controlled direct check of both content and tab strip during motion; regression checks for both drivers | Challenge geometry/repaint alternatives for redraw, re-adoption, interruption, and session safety before implementation. |
 

@@ -1,0 +1,155 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>HandyTerminal · Session tabs</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      color: #e7eef2;
+      background: #0c1b28;
+    }
+    * { box-sizing: border-box; }
+    body { min-width: 320px; min-height: 100vh; margin: 0; }
+    body::before {
+      position: fixed;
+      inset: -8%;
+      z-index: -1;
+      content: "";
+      background:
+        radial-gradient(ellipse at 16% 66%, rgba(185, 211, 225, .4), transparent 25%),
+        radial-gradient(ellipse at 22% 84%, rgba(71, 122, 157, .72), transparent 42%),
+        radial-gradient(ellipse at 78% 18%, rgba(46, 97, 132, .7), transparent 40%),
+        linear-gradient(145deg, #315a75, #16374d 52%, #0c1b28);
+      filter: blur(18px);
+      transform: scale(1.08);
+    }
+    main { width: min(1020px, calc(100% - 36px)); margin: 0 auto; padding: 48px 0 64px; }
+    .eyebrow { margin: 0 0 11px; color: #a8bfcc; font-size: 10px; letter-spacing: .12em; }
+    h1 { margin: 0; font-size: clamp(18px, 2.1vw, 24px); font-weight: 400; letter-spacing: -.045em; }
+    .description { margin: 10px 0 25px; color: #b0c1cb; font: 12px/1.6 -apple-system, BlinkMacSystemFont, sans-serif; }
+    .screen {
+      position: relative;
+      min-height: 440px;
+      overflow: hidden;
+      border: 1px solid rgba(218, 233, 241, .13);
+      border-radius: 5px;
+      background:
+        linear-gradient(180deg, rgba(25, 48, 65, .78), rgba(8, 22, 34, .85)),
+        rgba(9, 24, 36, .74);
+      box-shadow: 0 22px 65px rgba(2, 11, 18, .38);
+      backdrop-filter: blur(22px) saturate(125%);
+      -webkit-backdrop-filter: blur(22px) saturate(125%);
+    }
+    .topbar {
+      position: relative;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      height: 23px;
+      background: transparent;
+    }
+    .tabs {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 9px;
+      max-width: calc(100% - 24px);
+      overflow: hidden;
+      white-space: nowrap;
+    }
+    .tab {
+      max-width: 36vw;
+      overflow: hidden;
+      padding: 0;
+      border: 0;
+      background: transparent;
+      color: rgba(220, 232, 239, .43);
+      font: 400 9px/1.2 ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      letter-spacing: .01em;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      cursor: pointer;
+      transition: color .16s ease, text-shadow .16s ease;
+    }
+    .tab:hover { color: rgba(239, 246, 249, .78); }
+    .tab[aria-pressed="true"] {
+      color: #f0f5f7;
+      text-shadow: 0 0 9px rgba(219, 237, 245, .2);
+    }
+    .tab:focus-visible { outline: 1px solid rgba(222, 237, 245, .62); outline-offset: 3px; }
+    .separator { color: rgba(209, 224, 233, .27); font-size: 9px; user-select: none; }
+    .terminal-content { padding: 21px 24px; color: #d1dce3; font-size: 10px; line-height: 1.8; }
+    .terminal-content[hidden] { display: none; }
+    .line { min-height: 18px; white-space: pre-wrap; overflow-wrap: anywhere; }
+    .muted { color: #9cafbb; }
+    .accent { color: #c1d6e1; }
+    .prompt { color: #acd4c0; }
+    .caret { display: inline-block; width: 6px; height: 11px; margin-left: 3px; vertical-align: -2px; background: #d3e2e8; opacity: .75; }
+    @media (max-width: 600px) {
+      main { padding-top: 30px; }
+      .screen { min-height: 360px; }
+      .terminal-content { padding-inline: 16px; }
+    }
+    @media (prefers-reduced-motion: reduce) { *, *::before, *::after { transition-duration: .01ms !important; } }
+  </style>
+</head>
+<body>
+  <main>
+    <p class="eyebrow">HANDYTERMINAL / TOP PANEL</p>
+    <h1>Numbered sessions, centered in the top edge.</h1>
+    <p class="description">The centered session labels sit directly on the terminal's existing translucent surface. Only the text changes brightness: the active title stays clear while neighboring sessions recede. Select either label to preview the focus change.</p>
+
+    <section class="screen" aria-label="HandyTerminal session tab mockup">
+      <nav class="topbar tabs" aria-label="Terminal sessions">
+        <button class="tab" type="button" data-session="one" aria-pressed="true">1 tp2-log0660</button>
+        <span class="separator" aria-hidden="true">·</span>
+        <button class="tab" type="button" data-session="two" aria-pressed="false">2 tp2-log0660</button>
+      </nav>
+
+      <div class="terminal-content" id="session-one">
+        <div class="line muted">~/work/handy-terminal</div>
+        <div class="line"><span class="prompt">$</span> nvim hammerspoon/handy_terminal.lua</div>
+        <div class="line"></div>
+        <div class="line"><span class="muted">162</span> <span class="accent">M.cfg = {</span></div>
+        <div class="line"><span class="muted">163</span>   driver = <span class="accent">"kitty"</span>,</div>
+        <div class="line"><span class="muted">164</span>   app = <span class="accent">"HandyKitty"</span>,</div>
+        <div class="line"><span class="muted">165</span>   command = <span class="accent">"hermes"</span>,</div>
+        <div class="line"><span class="muted">166</span> }</div>
+        <div class="line"><span class="prompt">$</span> <span class="caret" aria-hidden="true"></span></div>
+      </div>
+      <div class="terminal-content" id="session-two" hidden>
+        <div class="line muted">~/work/handy-terminal</div>
+        <div class="line"><span class="prompt">$</span> git status --short</div>
+        <div class="line"></div>
+        <div class="line"><span class="accent">M</span>  hammerspoon/handy_terminal.lua</div>
+        <div class="line"><span class="accent">M</span>  docs/architecture.md</div>
+        <div class="line"><span class="accent">??</span> design/</div>
+        <div class="line"></div>
+        <div class="line"><span class="prompt">$</span> <span class="caret" aria-hidden="true"></span></div>
+      </div>
+    </section>
+  </main>
+  <script>
+    const tabs = [...document.querySelectorAll(".tab")];
+    const views = {
+      one: document.querySelector("#session-one"),
+      two: document.querySelector("#session-two")
+    };
+
+    for (const tab of tabs) {
+      tab.addEventListener("click", () => {
+        for (const candidate of tabs) {
+          const active = candidate === tab;
+          candidate.setAttribute("aria-pressed", String(active));
+        }
+        for (const [key, view] of Object.entries(views)) {
+          view.hidden = key !== tab.dataset.session;
+        }
+      });
+    }
+  </script>
+</body>
+</html>

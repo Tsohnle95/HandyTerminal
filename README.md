@@ -1,6 +1,6 @@
 # HandyTerminal
 
-HandyTerminal is a drop-down terminal for macOS, controlled by Hammerspoon. Hold the backtick key and scroll down to reveal the panel; scroll up to park it. Tapping backtick still types a backtick, and Command–Option–backtick is a keyboard toggle. The terminal process stays alive while the panel is parked, so its shell and scrollback remain available when reopened.
+HandyTerminal is a drop-down terminal for macOS, controlled by Hammerspoon. Hold the backtick key and scroll down to reveal the panel; scroll up to park it. Tapping backtick still types a backtick, and Command–Option–backtick is a keyboard toggle. In HandyKitty, Command–1 through Command–9 select tabs when the panel is focused or under the pointer. The terminal process stays alive while the panel is parked, so its shell and scrollback remain available when reopened.
 
 The default driver uses a separate clone of kitty, which can be hidden without hiding your normal kitty windows. Terminal.app is available as an alternative; it is shared with your other Terminal windows and needs Automation permission for Hammerspoon.
 
