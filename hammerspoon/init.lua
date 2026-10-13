@@ -7,7 +7,7 @@
 --   cmd+alt+`             -> fallback toggle
 --
 -- The implementation lives in ~/.hammerspoon/handy_terminal.lua
--- (https://github.com/Tsohnle95/HandyTerminal)
+-- (https://github.com/Tsohnle95/monorepo/tree/main/handy-terminal)
 
 require("hs.ipc") -- lets the `hs` command line tool talk to Hammerspoon
 

@@ -12,8 +12,8 @@ The default driver uses a separate clone of kitty, which can be hidden without h
 ## Install
 
 ```sh
-git clone https://github.com/Tsohnle95/HandyTerminal.git
-cd HandyTerminal
+git clone https://github.com/Tsohnle95/monorepo.git
+cd monorepo/handy-terminal
 sh install.sh
 ```
 
