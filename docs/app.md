@@ -22,8 +22,13 @@ backgrounds, and the cursor, then draws without holding the grid lock.
 
 ## Window and geometry
 
-- Borderless `NSWindow` subclass, `canBecomeKeyWindow` true, floating level,
+- Borderless `NSPanel` subclass with `.nonactivatingPanel`, `canBecomeKeyWindow`
+  true, floating level,
   `canJoinAllSpaces | canJoinAllApplications | fullScreenAuxiliary | ignoresCycle`.
+- The panel takes keyboard focus without activating the app: a non-activating
+  panel becomes key while the previous app stays active, so the first keystroke
+  lands in the terminal and closing the panel returns keys to the still-active
+  app. The app is never activated, so there is no activation to restore.
 - The window is **always flush with the true screen top**. `visibleFrame`'s
   menu-bar reservation becomes a content offset inside the panel
   (`view::set_content_top`): zero when an app window covers the screen's top edge

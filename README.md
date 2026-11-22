@@ -13,6 +13,9 @@ its own PTY, terminal grid, and CoreText renderer.
   `SIGHUP`), ⌘1…⌘9 select one. The strip shows `1 ~/code` style labels.
 - **Sessions persist** across hides: shell, working directory, scrollback, and
   running jobs stay alive while the panel is parked.
+- **Takes keyboard focus on open, without a click.** It is a non-activating
+  panel: it becomes key while the previous app stays active, so typing goes
+  straight to the terminal and nothing needs to be restored on close.
 - **Native look:** frameless vibrancy panel, flush with the true screen top,
   linear top-down reveal driven by Core Animation.
 - **Self-cleaning:** a tab disappears when its shell exits; closing the last tab

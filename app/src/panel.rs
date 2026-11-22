@@ -14,9 +14,9 @@ use objc2::runtime::AnyObject;
 use objc2::ClassType;
 use objc2::{define_class, msg_send, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
-    NSApplication, NSBackingStoreType, NSColor, NSEvent, NSRunningApplication, NSScreen, NSView,
+    NSApplication, NSBackingStoreType, NSColor, NSEvent, NSScreen, NSView,
     NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView,
-    NSWindow, NSWindowCollectionBehavior, NSWindowStyleMask, NSWorkspace,
+    NSPanel, NSWindowCollectionBehavior, NSWindowStyleMask, NSWorkspace,
 };
 use objc2_core_graphics::CGColor;
 use objc2_foundation::{NSNumber, NSPoint, NSRect, NSSize, NSString};
@@ -126,8 +126,8 @@ unsafe fn dict_bounds(dict: CFTypeRef) -> Option<(f64, f64, f64, f64)> {
 }
 
 define_class!(
-    // SAFETY: NSWindow has no subclassing requirements beyond main-thread use.
-    #[unsafe(super(NSWindow))]
+    // SAFETY: NSPanel has no subclassing requirements beyond main-thread use.
+    #[unsafe(super(NSPanel))]
     #[thread_kind = MainThreadOnly]
     #[name = "HTPanel"]
     struct HTPanel;
@@ -160,7 +160,6 @@ struct Panel {
     shown_rect: NSRect,
     duration: f64,
     shown: bool,
-    previous_pid: Option<i32>,
 }
 
 static DURATION_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(260);
@@ -182,7 +181,10 @@ impl Panel {
         let (shown_rect, _, reserved) = geometry(mtm);
         crate::view::set_content_top(reserved);
 
-        let style = NSWindowStyleMask::Borderless;
+        // A nonactivating panel can become key without activating the app, so
+        // the dropdown takes keyboard input while the previous app stays
+        // active (and keeps focus when the panel closes).
+        let style = NSWindowStyleMask::Borderless | NSWindowStyleMask::NonactivatingPanel;
         let window: Retained<HTPanel> = unsafe {
             let init = HTPanel::alloc(mtm).set_ivars(());
             let window: Option<Retained<HTPanel>> = msg_send![
@@ -200,6 +202,8 @@ impl Panel {
             window.setBackgroundColor(Some(&NSColor::clearColor()));
             window.setHasShadow(false);
             window.setReleasedWhenClosed(false);
+            let _: () = msg_send![&*window, setBecomesKeyOnlyIfNeeded: false];
+            window.setFloatingPanel(true);
             window.setMovable(false);
             window.setIgnoresMouseEvents(false);
             // Floating level: above normal windows, below the menu bar, so the
@@ -276,7 +280,6 @@ impl Panel {
             shown_rect,
             duration: DURATION_MS.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1000.0,
             shown: false,
-            previous_pid: None,
         }));
 
         PANEL.with(|slot| {
@@ -301,15 +304,10 @@ impl Panel {
                 let _ = crate::term::new_tab(cols, rows);
             }
         }
-        self.previous_pid = NSWorkspace::sharedWorkspace()
-            .frontmostApplication()
-            .map(|app| app.processIdentifier())
-            .filter(|pid| *pid != std::process::id() as i32);
         {
-            let app = NSApplication::sharedApplication(mtm);
-            app.activate();
             self.window.makeKeyAndOrderFront(None);
             self.window.makeFirstResponder(Some(&self.term_view));
+            self.window.makeKeyWindow();
         }
         self.window.setIgnoresMouseEvents(false);
         self.shown = true;
@@ -327,7 +325,6 @@ impl Panel {
         self.shown = false;
         self.window.setIgnoresMouseEvents(true);
         animate_mask(&self.mask, self.shown_rect.size.height, 0.0, self.duration);
-        let previous_pid = self.previous_pid.take();
         after(self.duration + 0.05, move || {
             PANEL.with(|slot| {
                 if let Some(panel) = slot.borrow().as_ref() {
@@ -337,16 +334,6 @@ impl Panel {
                     }
                 }
             });
-            // Manual hide returns focus to the app that had it before the panel.
-            if let Some(pid) = previous_pid {
-                if let Some(app) =
-                    NSRunningApplication::runningApplicationWithProcessIdentifier(pid)
-                {
-                    if let Some(mtm) = MainThreadMarker::new() {
-                        NSApplication::sharedApplication(mtm).yieldActivationToApplication(&app);
-                    }
-                }
-            }
         });
     }
 

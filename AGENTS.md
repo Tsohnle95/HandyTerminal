@@ -39,7 +39,7 @@ does not compile or run the app.
 
 | Area | Implementation | Responsibility |
 |---|---|---|
-| Panel/window | `app/src/panel.rs` | borderless `HTPanel`, geometry, mask reveal, focus restore, menu-bar strip |
+| Panel/window | `app/src/panel.rs` | borderless `NSPanel`, geometry, mask reveal, non-activating focus, menu-bar strip |
 | Gesture | `app/src/gesture.rs` | consuming CGEventTap: hold `` ` ``/`~` + scroll, replay, momentum |
 | Terminal/sessions | `app/src/term.rs` | PTY spawn, `alacritty_terminal` grid, cwd, tab registry, close/retire |
 | View/input | `app/src/view.rs` | tab strip + grid drawing (CoreText), key encoding, ⌘T/⌘W/⌘1-9 |
@@ -66,6 +66,11 @@ does not compile or run the app.
   a content offset (`view::set_content_top`): zero when an app window covers the
   top edge (fullscreen game), otherwise the reserved bar height. Never move the
   window per frame and never probe/inset in more than this one place.
+- **Focus without activation.** The panel is an `NSPanel` with
+  `.nonactivatingPanel`: it becomes key while the previous app stays active, so
+  keystrokes go to the terminal immediately and nothing is restored on close. Do
+  not reintroduce `NSApp.activate()` here; it would steal the menu bar and make
+  focus restoration fragile.
 - **The reveal is a top-anchored mask** animated with an explicit
   `CABasicAnimation` (linear, 260 ms), refreshed for the current screen/size on
   every show. The mask's model height is full before the animation, so a skipped
