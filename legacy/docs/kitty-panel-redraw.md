@@ -10,7 +10,7 @@ Mode: PROJECT
 
 ## Canonical context
 
-- Docs: [architecture](../../docs/architecture.md#driver-contracts), [operations](../../docs/operations.md#repository-checks-and-runtime-diagnostics).
+- Docs: [architecture](architecture.md#driver-contracts), [operations](operations.md#repository-checks-and-runtime-diagnostics).
 - Source: `hammerspoon/handy_terminal.lua` (`M.spawn`, `glide`, `M.show`, `M.hide`); installed copy at `~/.hammerspoon/handy_terminal.lua` (same bytes at last check).
 - Validation: `python3 scripts/verify.py`, `git diff --check`, controlled live Hammerspoon/Kitty checks; no automated runtime tests. Static gate does not parse Lua.
 

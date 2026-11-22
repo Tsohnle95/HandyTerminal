@@ -1,0 +1,405 @@
+//! Terminal view: draws the tab bar and grid with CoreText, and turns key
+//! events into PTY bytes or tab actions.
+
+use std::cell::{Cell, RefCell};
+
+use objc2::rc::Retained;
+use objc2::runtime::AnyObject;
+use objc2::{define_class, msg_send, AllocAnyThread, MainThreadMarker, MainThreadOnly};
+use objc2_app_kit::{
+    NSAttributedStringNSStringDrawing, NSBezierPath, NSColor, NSEvent, NSEventModifierFlags,
+    NSFont, NSFontAttributeName, NSForegroundColorAttributeName, NSStringDrawing, NSView,
+};
+use objc2_foundation::{
+    NSDictionary, NSMutableAttributedString, NSPoint, NSRange, NSRect, NSSize, NSString,
+};
+
+const FONT_SIZE: f64 = 13.0;
+const BG_ALPHA: f64 = 0.55;
+const TAB_BAR_H: f64 = 28.0;
+
+pub struct Metrics {
+    pub font: Retained<NSFont>,
+    pub cell_w: f64,
+    pub cell_h: f64,
+}
+
+define_class!(
+    // SAFETY: NSView has no subclassing requirements beyond main-thread use.
+    #[unsafe(super(NSView))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "HTermView"]
+    pub struct HTermView;
+
+    impl HTermView {
+        #[unsafe(method(isFlipped))]
+        fn is_flipped(&self) -> bool {
+            true
+        }
+
+        #[unsafe(method(acceptsFirstResponder))]
+        fn accepts_first_responder(&self) -> bool {
+            true
+        }
+
+        #[unsafe(method(drawRect:))]
+        fn draw_rect(&self, _dirty_rect: NSRect) {
+            draw(self);
+        }
+
+        #[unsafe(method(keyDown:))]
+        fn key_down(&self, event: &NSEvent) {
+            handle_key(self, event);
+        }
+    }
+);
+
+thread_local! {
+    static VIEW: RefCell<Option<Retained<HTermView>>> = const { RefCell::new(None) };
+    static METRICS: RefCell<Option<Metrics>> = const { RefCell::new(None) };
+    /// Menu-bar strip reserved at the top of the panel; content starts below.
+    static CONTENT_TOP: Cell<f64> = const { Cell::new(0.0) };
+}
+
+/// Set the top content offset (the menu-bar strip for the current display).
+pub fn set_content_top(top: f64) {
+    let top = top.max(0.0);
+    CONTENT_TOP.with(|cell| {
+        if (cell.get() - top).abs() > 0.5 {
+            cell.set(top);
+            request_redraw();
+        }
+    });
+}
+
+fn content_top() -> f64 {
+    CONTENT_TOP.with(|cell| cell.get())
+}
+
+/// Build the view, measure the font, and report the grid size it wants.
+pub fn create(mtm: MainThreadMarker, frame: NSRect) -> (Retained<HTermView>, u16, u16) {
+    let view: Retained<HTermView> = unsafe {
+        let init = HTermView::alloc(mtm).set_ivars(());
+        let view: Option<Retained<HTermView>> = msg_send![super(init), initWithFrame: frame];
+        view.expect("failed to create the terminal view")
+    };
+    view.setWantsLayer(true);
+    if let Some(layer) = view.layer() {
+        layer.setOpaque(false);
+    }
+
+    let metrics = measure();
+    let (cols, rows) = grid_dims(frame.size.width, frame.size.height, content_top(), &metrics);
+
+    METRICS.with(|slot| *slot.borrow_mut() = Some(metrics));
+    VIEW.with(|slot| *slot.borrow_mut() = Some(view.clone()));
+    (view, cols, rows)
+}
+
+/// Current grid size that fits the view (tab bar reserved).
+pub fn grid_size() -> Option<(u16, u16)> {
+    let metrics = metrics()?;
+    VIEW.with(|slot| {
+        slot.borrow().as_ref().map(|view| {
+            let bounds = view.bounds();
+            grid_dims(
+                bounds.size.width,
+                bounds.size.height,
+                content_top(),
+                &metrics,
+            )
+        })
+    })
+}
+
+pub fn request_redraw() {
+    VIEW.with(|slot| {
+        if let Some(view) = slot.borrow().as_ref() {
+            view.setNeedsDisplay(true);
+        }
+    });
+}
+
+fn metrics() -> Option<Metrics> {
+    METRICS.with(|slot| {
+        slot.borrow().as_ref().map(|m| Metrics {
+            font: m.font.clone(),
+            cell_w: m.cell_w,
+            cell_h: m.cell_h,
+        })
+    })
+}
+
+fn grid_dims(width: f64, height: f64, top: f64, metrics: &Metrics) -> (u16, u16) {
+    let cols = (width / metrics.cell_w).floor().max(1.0) as u16;
+    let rows = ((height - top - TAB_BAR_H) / metrics.cell_h)
+        .floor()
+        .max(1.0) as u16;
+    (cols, rows)
+}
+
+fn measure() -> Metrics {
+    let font = NSFont::fontWithName_size(&NSString::from_str("Menlo"), FONT_SIZE)
+        .or_else(|| Some(NSFont::monospacedSystemFontOfSize_weight(FONT_SIZE, 0.0)))
+        .expect("no monospace font available");
+
+    let probe = NSString::from_str("M");
+    let font_key = unsafe { NSFontAttributeName };
+    let attrs = NSDictionary::from_slices(&[font_key], &[as_any(&*font)]);
+    let size = unsafe { probe.sizeWithAttributes(Some(&attrs)) };
+
+    let line_height = font.ascender() - font.descender() + font.leading();
+    Metrics {
+        font,
+        cell_w: size.width.max(1.0),
+        cell_h: line_height.max(size.height).ceil(),
+    }
+}
+
+fn draw(view: &HTermView) {
+    let bounds = view.bounds();
+    let Some(metrics) = metrics() else { return };
+
+    NSColor::colorWithSRGBRed_green_blue_alpha(0.04, 0.05, 0.07, BG_ALPHA).setFill();
+    NSBezierPath::fillRect(bounds);
+
+    let top = content_top();
+    draw_tab_bar(&metrics, top);
+
+    let (cols, rows) = grid_dims(bounds.size.width, bounds.size.height, top, &metrics);
+    crate::term::resize(cols, rows);
+
+    let snapshot = crate::term::snapshot(rows as usize);
+
+    for (row, col, rgb) in &snapshot.backgrounds {
+        let rect = NSRect::new(
+            NSPoint::new(
+                *col as f64 * metrics.cell_w,
+                top + TAB_BAR_H + *row as f64 * metrics.cell_h,
+            ),
+            NSSize::new(metrics.cell_w, metrics.cell_h),
+        );
+        rgb_color(*rgb, 0.85).setFill();
+        NSBezierPath::fillRect(rect);
+    }
+
+    for run in &snapshot.runs {
+        let color = rgb_color(run.fg, 1.0);
+        let font = if run.bold {
+            NSFont::fontWithName_size(&NSString::from_str("Menlo-Bold"), FONT_SIZE)
+                .unwrap_or_else(|| metrics.font.clone())
+        } else {
+            metrics.font.clone()
+        };
+        draw_text(
+            &run.text,
+            NSPoint::new(
+                run.col as f64 * metrics.cell_w,
+                top + TAB_BAR_H + run.row as f64 * metrics.cell_h,
+            ),
+            &font,
+            &color,
+        );
+    }
+
+    if let Some((row, col)) = snapshot.cursor {
+        let rect = NSRect::new(
+            NSPoint::new(
+                col as f64 * metrics.cell_w,
+                top + TAB_BAR_H + row as f64 * metrics.cell_h,
+            ),
+            NSSize::new(metrics.cell_w, metrics.cell_h),
+        );
+        rgb_color((0xe6, 0xe6, 0xe6), 0.35).setFill();
+        NSBezierPath::fillRect(rect);
+    }
+}
+
+fn draw_tab_bar(metrics: &Metrics, top: f64) {
+    let count = crate::term::tab_count();
+    if count == 0 {
+        return;
+    }
+    let active = crate::term::active_index();
+
+    // Plain text only: "1  ~/code" per tab, active bright, others dim.
+    let mut x = 14.0;
+    for index in 0..count.min(9) {
+        let label = tab_label(index);
+        let color = if index == active {
+            rgb_color((0xf4, 0xf6, 0xf9), 1.0)
+        } else {
+            rgb_color((0x6c, 0x74, 0x80), 0.9)
+        };
+        draw_text(&label, NSPoint::new(x, top + 5.0), &metrics.font, &color);
+        x += label.chars().count() as f64 * metrics.cell_w + 16.0;
+    }
+}
+
+fn tab_label(index: usize) -> String {
+    let number = index + 1;
+    let cwd = match crate::term::tab_cwd(index) {
+        Some(path) if !path.is_empty() => path,
+        _ => return format!("{number}"),
+    };
+    let home = std::env::var("HOME").unwrap_or_default();
+    let mut path = if !home.is_empty() && cwd.starts_with(&home) {
+        format!("~{}", &cwd[home.len()..])
+    } else {
+        cwd
+    };
+    let max = 18;
+    if path.chars().count() > max {
+        let tail: String = path
+            .chars()
+            .rev()
+            .take(max - 1)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        path = format!("…{tail}");
+    }
+    format!("{number}  {path}")
+}
+
+fn draw_text(text: &str, point: NSPoint, font: &NSFont, color: &NSColor) {
+    let string = NSString::from_str(text);
+    let attributed =
+        NSMutableAttributedString::initWithString(NSMutableAttributedString::alloc(), &string);
+    let length = string.length();
+    unsafe {
+        attributed.addAttribute_value_range(
+            NSFontAttributeName,
+            as_any(&*font),
+            NSRange::new(0, length),
+        );
+        attributed.addAttribute_value_range(
+            NSForegroundColorAttributeName,
+            as_any(&*color),
+            NSRange::new(0, length),
+        );
+    }
+    attributed.drawAtPoint(point);
+}
+
+fn handle_key(view: &HTermView, event: &NSEvent) {
+    let modifiers = event.modifierFlags();
+    if modifiers.contains(NSEventModifierFlags::Command) {
+        if let Some(chars) = event.charactersIgnoringModifiers() {
+            let text = chars.to_string().to_lowercase();
+            if text == "t" {
+                open_tab(view);
+                return;
+            }
+            if text == "w" {
+                close_active_tab(view);
+                return;
+            }
+            if let Some(digit) = text.chars().next().and_then(|ch| ch.to_digit(10)) {
+                if (1..=9).contains(&digit) {
+                    if crate::term::select(digit as usize - 1) {
+                        view.setNeedsDisplay(true);
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    let bytes = encode_key(event, modifiers);
+    if !bytes.is_empty() {
+        crate::term::write(&bytes);
+    }
+}
+
+fn close_active_tab(view: &HTermView) {
+    let active = crate::term::active_index();
+    if !crate::term::close_tab(active) {
+        return;
+    }
+    if crate::term::tab_count() == 0 {
+        // Nothing left to show; park the panel. The next open starts a shell.
+        crate::panel::request_hide();
+    } else {
+        view.setNeedsDisplay(true);
+    }
+}
+
+fn open_tab(view: &HTermView) {
+    let Some(metrics) = metrics() else { return };
+    let bounds = view.bounds();
+    let (cols, rows) = grid_dims(
+        bounds.size.width,
+        bounds.size.height,
+        content_top(),
+        &metrics,
+    );
+    match crate::term::new_tab(cols, rows) {
+        Ok(index) => {
+            eprintln!(
+                "[tabs] opened {} (count={})",
+                index + 1,
+                crate::term::tab_count()
+            );
+            view.setNeedsDisplay(true)
+        }
+        Err(err) => eprintln!("[term] failed to open tab: {err}"),
+    }
+}
+
+fn encode_key(event: &NSEvent, modifiers: NSEventModifierFlags) -> Vec<u8> {
+    let app_cursor = crate::term::app_cursor_keys();
+    match event.keyCode() {
+        36 => return b"\r".to_vec(),                     // Return
+        48 => return b"\t".to_vec(),                     // Tab
+        51 => return vec![0x7f],                         // Delete
+        53 => return vec![0x1b],                         // Escape
+        115 => return cursor_sequence(b'H', app_cursor), // Home
+        119 => return cursor_sequence(b'F', app_cursor), // End
+        116 => return b"\x1b[5~".to_vec(),               // PageUp
+        121 => return b"\x1b[6~".to_vec(),               // PageDown
+        123 => return cursor_sequence(b'D', app_cursor), // Left
+        124 => return cursor_sequence(b'C', app_cursor), // Right
+        125 => return cursor_sequence(b'B', app_cursor), // Down
+        126 => return cursor_sequence(b'A', app_cursor), // Up
+        _ => {}
+    }
+
+    if modifiers.contains(NSEventModifierFlags::Control) {
+        if let Some(chars) = event.charactersIgnoringModifiers() {
+            if let Some(ch) = chars.to_string().chars().next() {
+                let upper = ch.to_ascii_uppercase() as u32;
+                if (0x40..=0x5f).contains(&upper) {
+                    return vec![(upper & 0x1f) as u8];
+                }
+            }
+        }
+    }
+
+    match event.characters() {
+        Some(text) => text.to_string().into_bytes(),
+        None => Vec::new(),
+    }
+}
+
+fn cursor_sequence(final_byte: u8, app_cursor: bool) -> Vec<u8> {
+    if app_cursor {
+        vec![0x1b, b'O', final_byte]
+    } else {
+        vec![0x1b, b'[', final_byte]
+    }
+}
+
+fn rgb_color(rgb: (u8, u8, u8), alpha: f64) -> Retained<NSColor> {
+    NSColor::colorWithSRGBRed_green_blue_alpha(
+        rgb.0 as f64 / 255.0,
+        rgb.1 as f64 / 255.0,
+        rgb.2 as f64 / 255.0,
+        alpha,
+    )
+}
+
+fn as_any<T: objc2::Message>(object: &T) -> &AnyObject {
+    unsafe { &*(object as *const T as *const AnyObject) }
+}

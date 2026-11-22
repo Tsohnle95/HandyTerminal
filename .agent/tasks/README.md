@@ -10,4 +10,4 @@ Lifecycle: `DRAFT → REVIEWED → ACTIVE → COMPLETE → DELETE`.
 - A completed file is temporary: move genuine remaining work to the backlog and delete the completed task file after final review. Git preserves completed implementation history.
 - A fresh agent should recover from root/scoped instructions, this index, the active task, relevant canonical docs, current source/tests, and meaningful Git checkpoints without conversation history.
 
-Active: [Kitty panel tab labels and resize redraw](kitty-panel-redraw.md) (DRAFT; short labels are live, resize redraw remains unresolved).
+Active: [Native Rust HandyTerminal app](native-panel-app.md) (ACTIVE; panel, gesture, tabs, and session lifecycle working; remaining polish in the task file). The old kitty task moved to [`legacy/docs/kitty-panel-redraw.md`](../../legacy/docs/kitty-panel-redraw.md).

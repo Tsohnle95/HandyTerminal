@@ -1,0 +1,559 @@
+//! PTY + terminal grid, one session per tab.
+//!
+//! Sessions are independent (own PTY, grid, reader thread); a single active
+//! index decides what the view renders and types into.
+
+use std::ffi::c_void;
+use std::io::{Read, Write};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+
+use alacritty_terminal::event::{Event, EventListener};
+use alacritty_terminal::grid::Dimensions;
+use alacritty_terminal::term::cell::Flags;
+use alacritty_terminal::term::{Config as TermConfig, Term};
+use alacritty_terminal::vte::ansi::{Color, NamedColor, Processor};
+use portable_pty::{native_pty_system, CommandBuilder, MasterPty, PtySize};
+
+const DEFAULT_FG: (u8, u8, u8) = (0xe6, 0xe6, 0xe6);
+const DEFAULT_BG: (u8, u8, u8) = (0x0a, 0x0c, 0x0f);
+
+struct Terminal {
+    term: Term<Proxy>,
+    parser: Processor,
+}
+
+#[derive(Clone, Copy)]
+struct Proxy;
+
+impl EventListener for Proxy {
+    fn send_event(&self, _event: Event) {}
+}
+
+struct Dims {
+    cols: usize,
+    rows: usize,
+}
+
+impl Dimensions for Dims {
+    fn columns(&self) -> usize {
+        self.cols
+    }
+    fn screen_lines(&self) -> usize {
+        self.rows
+    }
+    fn total_lines(&self) -> usize {
+        self.rows
+    }
+}
+
+struct Session {
+    pid: Option<u32>,
+    cwd: Mutex<Option<(std::time::Instant, Option<String>)>>,
+    terminal: Mutex<Terminal>,
+    master: Mutex<Box<dyn MasterPty + Send>>,
+    writer: Mutex<Box<dyn Write + Send>>,
+    size: Mutex<(u16, u16)>,
+}
+
+static SESSIONS: OnceLock<Mutex<Vec<Arc<Session>>>> = OnceLock::new();
+static ACTIVE: AtomicUsize = AtomicUsize::new(0);
+static COMMAND: OnceLock<String> = OnceLock::new();
+
+fn sessions() -> &'static Mutex<Vec<Arc<Session>>> {
+    SESSIONS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// Command to run before leaving an interactive shell (diagnostics/tests).
+pub fn set_command(command: String) {
+    let _ = COMMAND.set(command);
+}
+
+/// Start the first tab.
+pub fn start(cols: u16, rows: u16) -> Result<(), String> {
+    spawn_session(cols, rows, None)?;
+    Ok(())
+}
+
+/// Open a new tab and make it active. Returns its index.
+pub fn new_tab(cols: u16, rows: u16) -> Result<usize, String> {
+    spawn_session(cols, rows, None)
+}
+
+/// Test hook: open a tab running `command`.
+pub fn new_tab_cmd(cols: u16, rows: u16, command: &str) -> Result<usize, String> {
+    spawn_session(cols, rows, Some(command))
+}
+
+fn spawn_session(cols: u16, rows: u16, command: Option<&str>) -> Result<usize, String> {
+    let pty_system = native_pty_system();
+    let pair = pty_system
+        .openpty(PtySize {
+            rows,
+            cols,
+            pixel_width: 0,
+            pixel_height: 0,
+        })
+        .map_err(|err| format!("openpty: {err}"))?;
+
+    let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into());
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/".into());
+
+    let mut cmd = CommandBuilder::new(&shell);
+    let command = command
+        .map(|value| value.to_string())
+        .or_else(|| COMMAND.get().cloned())
+        .or_else(|| std::env::var("HT_EXEC").ok())
+        .filter(|command| !command.is_empty());
+    match command {
+        Some(command) => {
+            cmd.arg("-lc");
+            cmd.arg(format!("{command}; exec {shell} -li"));
+        }
+        None => {
+            cmd.arg("-l");
+        }
+    }
+    cmd.cwd(&home);
+    for (key, value) in [
+        ("TERM", "xterm-256color"),
+        ("COLORTERM", "truecolor"),
+        ("TERM_PROGRAM", "HandyTerminal"),
+        ("TERM_PROGRAM_VERSION", "0.1.0"),
+    ] {
+        cmd.env(key, value);
+    }
+    if std::env::var_os("LANG").is_none() {
+        cmd.env("LANG", "en_US.UTF-8");
+    }
+
+    let child = pair
+        .slave
+        .spawn_command(cmd)
+        .map_err(|err| format!("spawn shell: {err}"))?;
+    let child_pid = child.process_id();
+    drop(pair.slave);
+
+    let mut reader = pair
+        .master
+        .try_clone_reader()
+        .map_err(|err| format!("pty reader: {err}"))?;
+    let writer = pair
+        .master
+        .take_writer()
+        .map_err(|err| format!("pty writer: {err}"))?;
+
+    let config = TermConfig {
+        scrolling_history: 2000,
+        ..TermConfig::default()
+    };
+    let term = Term::new(
+        config,
+        &Dims {
+            cols: cols as usize,
+            rows: rows as usize,
+        },
+        Proxy,
+    );
+
+    let session = Arc::new(Session {
+        pid: child_pid,
+        cwd: Mutex::new(None),
+        terminal: Mutex::new(Terminal {
+            term,
+            parser: Processor::new(),
+        }),
+        master: Mutex::new(pair.master),
+        writer: Mutex::new(writer),
+        size: Mutex::new((cols, rows)),
+    });
+
+    let index = {
+        let mut list = sessions().lock().map_err(|_| "session lock poisoned")?;
+        list.push(session.clone());
+        list.len() - 1
+    };
+    ACTIVE.store(index, Ordering::Relaxed);
+
+    std::thread::spawn(move || {
+        let mut child = child;
+        let _ = child.wait();
+    });
+
+    let reader_session = session.clone();
+    std::thread::spawn(move || {
+        let mut buffer = [0u8; 16 * 1024];
+        loop {
+            match reader.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(count) => {
+                    if let Ok(mut terminal) = reader_session.terminal.lock() {
+                        let Terminal { term, parser } = &mut *terminal;
+                        parser.advance(term, &buffer[..count]);
+                    }
+                    request_redraw();
+                }
+                Err(_) => break,
+            }
+        }
+        retire_session(&reader_session);
+        request_redraw();
+    });
+
+    Ok(index)
+}
+
+fn request_redraw() {
+    use dispatch2::DispatchQueue;
+    DispatchQueue::main().exec_async(crate::view::request_redraw);
+}
+
+fn active_session() -> Option<Arc<Session>> {
+    let index = ACTIVE.load(Ordering::Relaxed);
+    sessions().lock().ok()?.get(index).cloned()
+}
+
+extern "C" {
+    fn proc_pidinfo(pid: i32, flavor: i32, arg: u64, buffer: *mut c_void, size: i32) -> i32;
+}
+
+const PROC_PIDVNODEPATHINFO: i32 = 9;
+const VNODEPATHINFO_SIZE: usize = 2352;
+const CWD_PATH_OFFSET: usize = 152;
+const MAXPATHLEN: usize = 1024;
+
+fn cwd_for_pid(pid: u32) -> Option<String> {
+    let mut buffer = [0u8; VNODEPATHINFO_SIZE];
+    let written = unsafe {
+        proc_pidinfo(
+            pid as i32,
+            PROC_PIDVNODEPATHINFO,
+            0,
+            buffer.as_mut_ptr() as *mut c_void,
+            VNODEPATHINFO_SIZE as i32,
+        )
+    };
+    if written <= 0 {
+        return None;
+    }
+    let path = &buffer[CWD_PATH_OFFSET..CWD_PATH_OFFSET + MAXPATHLEN];
+    let end = path.iter().position(|byte| *byte == 0)?;
+    if end == 0 {
+        return None;
+    }
+    String::from_utf8(path[..end].to_vec()).ok()
+}
+
+/// Current directory of a tab's shell, cached briefly (draw calls this).
+pub fn tab_cwd(index: usize) -> Option<String> {
+    let session = sessions().lock().ok()?.get(index).cloned()?;
+    {
+        if let Ok(cache) = session.cwd.lock() {
+            if let Some((at, value)) = &*cache {
+                if at.elapsed() < std::time::Duration::from_millis(300) {
+                    return value.clone();
+                }
+            }
+        }
+    }
+    let value = session.pid.and_then(cwd_for_pid);
+    if let Ok(mut cache) = session.cwd.lock() {
+        *cache = Some((std::time::Instant::now(), value.clone()));
+    }
+    value
+}
+
+/// The shell exited on its own: drop that tab (and hide an empty panel).
+fn retire_session(session: &Arc<Session>) {
+    let index = {
+        let Ok(list) = sessions().lock() else { return };
+        list.iter()
+            .position(|candidate| Arc::ptr_eq(candidate, session))
+    };
+    let Some(index) = index else { return };
+    close_tab(index);
+    if tab_count() == 0 {
+        use dispatch2::DispatchQueue;
+        DispatchQueue::main().exec_async(crate::panel::request_hide);
+    }
+}
+
+pub fn tab_count() -> usize {
+    sessions().lock().map(|list| list.len()).unwrap_or(0)
+}
+
+pub fn active_index() -> usize {
+    ACTIVE.load(Ordering::Relaxed)
+}
+
+/// Select a tab by index; out-of-range requests are ignored.
+/// Close one tab: hang up its shell, drop it from the registry, and keep the
+/// active index pointing at a live tab. Returns false when the index is gone.
+pub fn close_tab(index: usize) -> bool {
+    let removed = {
+        let Ok(mut list) = sessions().lock() else {
+            return false;
+        };
+        if index >= list.len() {
+            return false;
+        }
+        let session = list.remove(index);
+        if let Some(pid) = session.pid {
+            // The shell is a session leader; signal its group so the TUI and
+            // children die with it, then the process itself as a fallback.
+            unsafe {
+                libc::kill(-(pid as i32), libc::SIGHUP);
+                libc::kill(pid as i32, libc::SIGHUP);
+            }
+        }
+        list.len()
+    };
+
+    let current = ACTIVE.load(Ordering::Relaxed);
+    let next = if removed == 0 {
+        0
+    } else if index < current {
+        current - 1
+    } else {
+        current.min(removed - 1)
+    };
+    ACTIVE.store(next, Ordering::Relaxed);
+    request_redraw();
+    true
+}
+
+pub fn select(index: usize) -> bool {
+    let count = tab_count();
+    if index >= count {
+        return false;
+    }
+    ACTIVE.store(index, Ordering::Relaxed);
+    request_redraw();
+    true
+}
+
+pub fn write(bytes: &[u8]) {
+    let Some(session) = active_session() else {
+        return;
+    };
+    if let Ok(mut writer) = session.writer.lock() {
+        let _ = writer.write_all(bytes);
+        let _ = writer.flush();
+    };
+}
+
+pub fn resize(cols: u16, rows: u16) {
+    let Some(session) = active_session() else {
+        return;
+    };
+    let mut size = match session.size.lock() {
+        Ok(size) => size,
+        Err(_) => return,
+    };
+    if *size == (cols, rows) {
+        return;
+    }
+    *size = (cols, rows);
+    drop(size);
+
+    if let Ok(master) = session.master.lock() {
+        let _ = master.resize(PtySize {
+            rows,
+            cols,
+            pixel_width: 0,
+            pixel_height: 0,
+        });
+    }
+    if let Ok(mut terminal) = session.terminal.lock() {
+        terminal.term.resize(Dims {
+            cols: cols as usize,
+            rows: rows as usize,
+        });
+    }
+    request_redraw();
+}
+
+pub fn app_cursor_keys() -> bool {
+    use alacritty_terminal::term::TermMode;
+    active_session()
+        .and_then(|session| {
+            session
+                .terminal
+                .lock()
+                .ok()
+                .map(|t| t.term.mode().contains(TermMode::APP_CURSOR))
+        })
+        .unwrap_or(false)
+}
+
+pub struct Run {
+    pub row: usize,
+    pub col: usize,
+    pub text: String,
+    pub fg: (u8, u8, u8),
+    pub bold: bool,
+}
+
+pub struct Snapshot {
+    pub runs: Vec<Run>,
+    pub backgrounds: Vec<(usize, usize, (u8, u8, u8))>,
+    pub cursor: Option<(usize, usize)>,
+}
+
+impl Snapshot {
+    fn empty() -> Self {
+        Self {
+            runs: Vec::new(),
+            backgrounds: Vec::new(),
+            cursor: None,
+        }
+    }
+}
+
+/// Copy the visible grid into plain data so drawing never holds the lock.
+pub fn snapshot(rows: usize) -> Snapshot {
+    let Some(session) = active_session() else {
+        return Snapshot::empty();
+    };
+    let Ok(terminal) = session.terminal.lock() else {
+        return Snapshot::empty();
+    };
+
+    let content = terminal.term.renderable_content();
+    let mut snapshot = Snapshot::empty();
+    let mut current: Option<Run> = None;
+
+    for indexed in content.display_iter {
+        let point = indexed.point;
+        let cell = indexed.cell;
+        let line = point.line.0;
+        if line < 0 || line as usize >= rows {
+            continue;
+        }
+        let row = line as usize;
+        let col = point.column.0;
+
+        if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+            continue;
+        }
+
+        let inverse = cell.flags.contains(Flags::INVERSE);
+        let mut fg = resolve(cell.fg, DEFAULT_FG);
+        let mut bg = resolve(cell.bg, DEFAULT_BG);
+        if inverse {
+            std::mem::swap(&mut fg, &mut bg);
+        }
+        if cell.flags.contains(Flags::DIM) {
+            fg = dim(fg);
+        }
+        if bg != DEFAULT_BG {
+            snapshot.backgrounds.push((row, col, bg));
+        }
+
+        let ch = cell.c;
+        if ch <= ' ' || cell.flags.contains(Flags::HIDDEN) {
+            if let Some(run) = current.take() {
+                snapshot.runs.push(run);
+            }
+            continue;
+        }
+
+        let bold = cell.flags.contains(Flags::BOLD);
+        match current.as_mut() {
+            Some(run)
+                if run.row == row
+                    && run.col + run.text.chars().count() == col
+                    && run.fg == fg
+                    && run.bold == bold =>
+            {
+                run.text.push(ch);
+            }
+            _ => {
+                if let Some(run) = current.take() {
+                    snapshot.runs.push(run);
+                }
+                current = Some(Run {
+                    row,
+                    col,
+                    text: ch.to_string(),
+                    fg,
+                    bold,
+                });
+            }
+        }
+    }
+    if let Some(run) = current {
+        snapshot.runs.push(run);
+    }
+
+    let cursor = content.cursor.point;
+    if cursor.line.0 >= 0 && (cursor.line.0 as usize) < rows {
+        snapshot.cursor = Some((cursor.line.0 as usize, cursor.column.0));
+    }
+    snapshot
+}
+
+fn resolve(color: Color, default: (u8, u8, u8)) -> (u8, u8, u8) {
+    match color {
+        Color::Spec(rgb) => (rgb.r, rgb.g, rgb.b),
+        Color::Indexed(index) => palette(index),
+        Color::Named(named) => named_color(named, default),
+    }
+}
+
+fn named_color(named: NamedColor, default: (u8, u8, u8)) -> (u8, u8, u8) {
+    let index = named as u16;
+    if index < 16 {
+        return palette(index as u8);
+    }
+    match index {
+        256 => DEFAULT_FG, // Foreground
+        257 => DEFAULT_BG, // Background
+        258 => DEFAULT_FG, // Cursor
+        259..=261 => palette((index - 259 + 8) as u8),
+        262..=264 => dim(palette((index - 262) as u8)),
+        _ => default,
+    }
+}
+
+fn palette(index: u8) -> (u8, u8, u8) {
+    const BASE: [(u8, u8, u8); 16] = [
+        (0x00, 0x00, 0x00),
+        (0xcd, 0x31, 0x31),
+        (0x0d, 0xbc, 0x79),
+        (0xe5, 0xe5, 0x10),
+        (0x24, 0x72, 0xc8),
+        (0xbc, 0x3f, 0xbc),
+        (0x11, 0xa8, 0xcd),
+        (0xe5, 0xe5, 0xe5),
+        (0x66, 0x66, 0x66),
+        (0xf1, 0x4c, 0x4c),
+        (0x2e, 0xcc, 0x8f),
+        (0xf5, 0xf5, 0x43),
+        (0x3b, 0x8e, 0xeb),
+        (0xd6, 0x5c, 0xd6),
+        (0x29, 0xc3, 0xe8),
+        (0xff, 0xff, 0xff),
+    ];
+    if index < 16 {
+        return BASE[index as usize];
+    }
+    if index < 232 {
+        let index = index - 16;
+        let steps = [0u8, 95, 135, 175, 215, 255];
+        let r = steps[(index / 36) as usize];
+        let g = steps[((index % 36) / 6) as usize];
+        let b = steps[(index % 6) as usize];
+        return (r, g, b);
+    }
+    let value = 8 + (index - 232) * 10;
+    (value, value, value)
+}
+
+fn dim(color: (u8, u8, u8)) -> (u8, u8, u8) {
+    (
+        (color.0 as u16 * 2 / 3) as u8,
+        (color.1 as u16 * 2 / 3) as u8,
+        (color.2 as u16 * 2 / 3) as u8,
+    )
+}

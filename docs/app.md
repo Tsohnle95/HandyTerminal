@@ -1,0 +1,124 @@
+# HandyTerminal: architecture and operations
+
+HandyTerminal is a single macOS application (Rust, AppKit through `objc2`) that
+owns its panel window, global gesture, and terminal sessions. It has no external
+terminal, no Hammerspoon, and no AppleScript/Accessibility window automation.
+
+## Process and modules
+
+| Piece | File | Notes |
+|---|---|---|
+| Bootstrap, CLI, test hooks | `app/src/main.rs` | single-instance guard, activation policy, `--selftest`/`--demo`, log redirect |
+| Window, geometry, reveal, focus | `app/src/panel.rs` | borderless `HTPanel`, top-anchored mask, focus capture/restore |
+| Gesture | `app/src/gesture.rs` | consuming `CGEventTap`, hold `` ` ``/`~` + scroll, replay, momentum |
+| Sessions | `app/src/term.rs` | PTY per tab, `alacritty_terminal` grid, cwd, tab registry |
+| Drawing and input | `app/src/view.rs` | CoreText runs, tab strip, key encoding, ⌘T/⌘W/⌘1-9 |
+| Optional hotkey | `app/src/hotkey.rs` | Carbon chord, **off by default** |
+| Bundle/install | `app/scripts/bundle.sh` | build, sign, `.app`, optional `/Applications` install |
+
+The reader thread parses PTY output into that tab's `Term` behind a mutex and
+pings the main thread with `setNeedsDisplay`. Drawing snapshots runs,
+backgrounds, and the cursor, then draws without holding the grid lock.
+
+## Window and geometry
+
+- Borderless `NSWindow` subclass, `canBecomeKeyWindow` true, floating level,
+  `canJoinAllSpaces | canJoinAllApplications | fullScreenAuxiliary | ignoresCycle`.
+- The window is **always flush with the true screen top**. `visibleFrame`'s
+  menu-bar reservation becomes a content offset inside the panel
+  (`view::set_content_top`): zero when an app window covers the screen's top edge
+  (fullscreen/borderless game), otherwise the reserved bar height. A visible menu
+  bar covers the strip exactly; a hidden one leaves panel background, never a gap.
+- Slide geometry is fixed at open time (42% of the visible height, full width).
+  The panel is placed on the screen under the pointer.
+- Hidden means the mask is closed and the window is ordered out after the
+  animation; the shell keeps running.
+
+## Reveal
+
+The content never moves and the window never resizes during the animation. A
+top-anchored `CALayer` mask (opaque, anchor `(0.5, 1.0)`, positioned at the top
+edge) grows `bounds.size.height` from 0 to the panel height with an explicit
+`CABasicAnimation`, linear, 260 ms. The mask geometry is refreshed on every show,
+so moving to another display or a different panel height cannot clip content. The
+model height is set to full before the animation, so a skipped animation shows
+the panel rather than leaving it invisible.
+
+## Gesture
+
+A consuming session-level event tap watches `` ` `` key downs/ups and scroll
+wheels. Holding `` ` `` (or `~`, shift is preserved) and scrolling by at least
+one pixel issues one command per hold: down = show, up = hide. Any scroll marks
+the key as used, so a tap still types. Momentum ticks are swallowed; synthetic
+replay events are tagged so the tap ignores them. The tap needs Accessibility and
+Input Monitoring; without them the app still runs and retries every 2 s.
+
+## Sessions and tabs
+
+Each tab is an independent PTY + `Term` + reader thread in a registry with an
+active index. ⌘T spawns a login shell in `$HOME`; ⌘W sends `SIGHUP` to that tab's
+shell group, removes only that session, and moves the active index; a shell that
+exits on its own is retired the same way. Closing the last tab hides the panel
+and the next open spawns a fresh shell. Tab labels show the number and the
+shell's working directory (`~` shortened, long paths tail-ellipsized), read with
+`proc_pidinfo` and cached for 300 ms.
+
+## Permissions and signing
+
+- **Accessibility** (`kTCCServicePostEvent`) is needed for the tap and synthetic
+  replay; **Input Monitoring** (`kTCCServiceListenEvent`) for reading events.
+- TCC grants are tied to the code identity. `bundle.sh` signs with the local
+  `SnapNote Local Signing` identity when present (`HT_SIGN_ID` overrides) so
+  rebuilds keep their grants; ad-hoc signing changes the cdhash every build and
+  forces re-approval, and can leave a stale PostEvent record
+  (`Failed to match existing code requirement`). If that happens:
+  `tccutil reset PostEvent com.tssohnle.handyterminal` (then re-grant).
+- A `.app` bundle is mandatory for activation and keyboard focus.
+- The app is a login item; `open -a HandyTerminal` restarts it.
+
+## Build, install, remove
+
+```sh
+PATH="$HOME/.cargo/bin:$PATH"
+sh app/scripts/bundle.sh              # app/target/HandyTerminal.app
+sh app/scripts/bundle.sh --install    # /Applications/HandyTerminal.app
+open -a HandyTerminal
+```
+
+Remove: quit the app, delete `/Applications/HandyTerminal.app`, remove the login
+item, `tccutil reset Accessibility com.tssohnle.handyterminal` and
+`tccutil reset ListenEvent com.tssohnle.handyterminal`, and delete
+`~/Library/Logs/HandyTerminal.log`.
+
+## Diagnostics
+
+- Log: `~/Library/Logs/HandyTerminal.log` (stderr redirected at startup;
+  `[app]`, `[gesture]`, `[term]`, `[tabs]` lines).
+- `--selftest`: opens and closes the panel, prints `debug_state` (shown/visible/
+  key/active/front pid/frame) and exits.
+- `--demo`: shows the panel for six seconds.
+- Test hooks: a `Contents/Resources/test.conf` in a **test bundle** can set
+  `panel_test`, `tabs_test`, `close_test`, `dead_test`, `cwd_test`, `motion_test`,
+  `gesture_test`, `duration_ms`, `log`, and `exec`. These are diagnostics only;
+  do not ship a bundle containing `test.conf`.
+
+## Troubleshooting
+
+| Symptom | Check |
+|---|---|
+| Panel never appears | Is the app running (`pgrep -f /Applications/HandyTerminal.app`)? Was it launched from the `.app` (focus)? Log for `[app] … exiting` (duplicate instance). |
+| Gesture does nothing | Log `[gesture] tap installed`; if absent, grant Accessibility **and** Input Monitoring (Settings → Privacy & Security). Retry is automatic. |
+| Text clipped at the top | The mask is refreshed on show; if it persists, confirm the panel is on the expected display (geometry follows the pointer). |
+| No shell in the panel | `openpty` failed (e.g. launching from a sandboxed shell). Launch from Finder/`open`; check `[term] failed to start shell`. |
+| Permissions keep resetting | Rebuilds must keep the same signing identity; check `codesign -dv /Applications/HandyTerminal.app`. |
+
+## Known limits
+
+No Esc-to-hide or hide-on-blur yet, no IME, mouse selection/reporting, scrollback
+scrolling, images, or a user config file; the renderer is CoreText rather than
+Metal. The tab strip is always reserved (28 px) plus the menu-bar strip.
+
+## Legacy
+
+`legacy/` contains the previous Hammerspoon module, its kitty clone installer,
+and its docs. It is archived for reference and is not built or supported.

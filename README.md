@@ -1,26 +1,87 @@
 # HandyTerminal
 
-HandyTerminal is a drop-down terminal for macOS, controlled by Hammerspoon. Hold the backtick key and scroll down to reveal the panel; scroll up to park it. Tapping backtick still types a backtick, and Command–Option–backtick is a keyboard toggle. In HandyKitty, Command–1 through Command–9 select tabs when the panel is focused or under the pointer. The terminal process stays alive while the panel is parked, so its shell and scrollback remain available when reopened.
+A native macOS drop-down terminal. Hold **`** (or **~**) and scroll, and a
+translucent panel slides down from the top edge of the active screen with a live
+shell inside. No Hammerspoon, no kitty, no wrapper app: one Rust application with
+its own PTY, terminal grid, and CoreText renderer.
 
-The default driver uses a separate clone of kitty, which can be hidden without hiding your normal kitty windows. Terminal.app is available as an alternative; it is shared with your other Terminal windows and needs Automation permission for Hammerspoon.
+## Features
+
+- **Gesture:** hold `` ` `` / `~` and scroll down to open, scroll up to close.
+  Tapping `` ` `` still types a backtick; ⌘/⌃/⌥/⇧+`` ` `` pass through.
+- **Tabs:** ⌘T opens a tab, ⌘W closes only that tab (its shell group gets
+  `SIGHUP`), ⌘1…⌘9 select one. The strip shows `1 ~/code` style labels.
+- **Sessions persist** across hides: shell, working directory, scrollback, and
+  running jobs stay alive while the panel is parked.
+- **Native look:** frameless vibrancy panel, flush with the true screen top,
+  linear top-down reveal driven by Core Animation.
+- **Self-cleaning:** a tab disappears when its shell exits; closing the last tab
+  hides the panel and the next open starts a fresh shell.
 
 ## Requirements
 
-- macOS and [Hammerspoon](https://www.hammerspoon.org) with Accessibility permission.
-- Kitty installed at `/Applications/kitty.app` for the default driver, or use the built-in Terminal.app alternative.
+- macOS 14 or newer (developed on macOS 27 arm64), Command Line Tools.
+- Rust stable (`cargo`).
+- A one-time grant of **Accessibility** and **Input Monitoring** to
+  `HandyTerminal` so the global scroll gesture can be captured. The app prompts
+  for both on first launch and retries until granted.
 
-## Install
+## Build and install
 
 ```sh
-git clone https://github.com/Tsohnle95/monorepo.git
-cd monorepo/handy-terminal
-sh install.sh
+PATH="$HOME/.cargo/bin:$PATH"
+sh app/scripts/bundle.sh             # builds app/target/HandyTerminal.app
+sh app/scripts/bundle.sh --install   # installs /Applications/HandyTerminal.app
+open -a HandyTerminal
 ```
 
-The installer downloads Hammerspoon if it is missing, prepares the HandyKitty clone when kitty is installed, copies the module to `~/.hammerspoon`, connects it to `init.lua`, imports the optional Terminal profile, and launches Hammerspoon. Grant Hammerspoon Accessibility permission in System Settings → Privacy & Security → Accessibility. If you choose the Terminal driver, approve the first Hammerspoon-to-Terminal Automation prompt.
+A `.app` bundle is required: macOS will not activate a bare binary, so the panel
+could never take keyboard focus. The script signs with the local
+`SnapNote Local Signing` identity when available (stable TCC identity across
+rebuilds) and falls back to ad-hoc signing. Override with `HT_SIGN_ID`.
 
-## Configuration
+The app is a login item; `open -a HandyTerminal` restarts it if it is ever not
+running.
 
-Copy `hammerspoon/handy_terminal_config.example.lua` to `~/.hammerspoon/handy_terminal_config.lua`, edit it, and reload Hammerspoon from its menu bar menu. Reload re-adopts the existing terminal window, so the running shell session survives. The example recommends the wrapped `hermes --tui` command; edit `command` if you use a different terminal program. Kitty redraws the live TUI on each height change during the panel slide. Terminal.app can freeze a safely wrapped foreground command during its visible resize. To choose Terminal.app, set `driver = "terminal"`, `app = "Terminal"`, and `ownApp = false` in your config. The last setting is required because Terminal is shared with your other windows.
+## Usage
 
-For setup details and recovery, see [operations](docs/operations.md). For driver behavior and design constraints, see [architecture](docs/architecture.md).
+| Input | Result |
+|---|---|
+| hold `` ` `` or `~`, scroll down | open the panel |
+| hold `` ` `` or `~`, scroll up | close the panel |
+| tap `` ` `` / `~` | type the character |
+| ⌘T | new tab |
+| ⌘W | close the active tab (only that shell) |
+| ⌘1 … ⌘9 | select tab |
+
+## Project layout
+
+| Path | Purpose |
+|---|---|
+| [`app/src/panel.rs`](app/src/panel.rs) | window, geometry, reveal animation, focus |
+| [`app/src/gesture.rs`](app/src/gesture.rs) | global event tap: hold-`` ` `` + scroll, replay |
+| [`app/src/term.rs`](app/src/term.rs) | PTY sessions, grids, cwd lookup, tab registry |
+| [`app/src/view.rs`](app/src/view.rs) | tab strip and grid drawing, key encoding |
+| [`app/src/hotkey.rs`](app/src/hotkey.rs) | optional Carbon hotkey (disabled by default) |
+| [`app/scripts/bundle.sh`](app/scripts/bundle.sh) | build, sign, install the `.app` |
+| [`docs/app.md`](docs/app.md) | architecture, permissions, diagnostics |
+| [`legacy/`](legacy/README.md) | archived Hammerspoon + kitty implementation |
+
+## Diagnostics
+
+Runtime logs go to `~/Library/Logs/HandyTerminal.log`. `--selftest` exercises the
+panel open/close, and test hooks (`panel_test`, `tabs_test`, `close_test`,
+`dead_test`, `cwd_test`, `motion_test`, `duration_ms`) can be enabled through
+`Contents/Resources/test.conf` in a test bundle. See
+[`docs/app.md`](docs/app.md).
+
+## Legacy
+
+The previous implementation (a Hammerspoon module driving a kitty clone) is
+archived under [`legacy/`](legacy/README.md) for reference. It is not built,
+installed, or supported; the native app in [`app/`](app/Cargo.toml) is the
+current version.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
