@@ -80,7 +80,11 @@ there is no mouse selection.
 ## Sessions and tabs
 
 Each tab is an independent PTY + `Term` + reader thread in a registry with an
-active index. ⌘T spawns a login shell in `$HOME`; ⌘W sends `SIGHUP` to that tab's
+active index. ⌘T spawns an **interactive login shell** (`-l -i`) in `$HOME`, so
+the user's rc file is sourced: PATH additions from `~/.zshrc` (cargo, node,
+opencode, bun, …) are present exactly as in Terminal/iTerm. A login-only shell
+(`-l`) skips `~/.zshrc` and leaves scripts without the user's build environment;
+`HOME`/`SHELL` are passed explicitly because launchd's environment is minimal. ⌘W sends `SIGHUP` to that tab's
 shell group, removes only that session, and moves the active index; a shell that
 exits on its own is retired the same way. Closing the last tab hides the panel
 and the next open spawns a fresh shell. Tab labels show the number and the

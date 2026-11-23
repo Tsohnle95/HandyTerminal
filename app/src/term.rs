@@ -107,14 +107,25 @@ fn spawn_session(cols: u16, rows: u16, command: Option<&str>) -> Result<usize, S
         .filter(|command| !command.is_empty());
     match command {
         Some(command) => {
-            cmd.arg("-lc");
+            // Interactive so the user's rc file (PATH, aliases) is loaded.
+            cmd.arg("-l");
+            cmd.arg("-i");
+            cmd.arg("-c");
             cmd.arg(format!("{command}; exec {shell} -li"));
         }
         None => {
+            // Login *and* interactive: `-l` alone skips ~/.zshrc, which is where
+            // PATH additions (cargo, node, opencode, ...) usually live, leaving
+            // the panel's shell without the user's build environment.
             cmd.arg("-l");
+            cmd.arg("-i");
         }
     }
     cmd.cwd(&home);
+    // launchd starts the app with a minimal environment; make sure the shell's
+    // own identity is present so login/rc logic behaves like a normal terminal.
+    cmd.env("HOME", &home);
+    cmd.env("SHELL", &shell);
     for (key, value) in [
         ("TERM", "xterm-256color"),
         ("COLORTERM", "truecolor"),
