@@ -35,7 +35,7 @@ extern "C" {
     fn CGWindowListCopyWindowInfo(option: u32, relative_to: u32) -> CFTypeRef;
     static kCGWindowLayer: CFTypeRef;
     static kCGWindowBounds: CFTypeRef;
-    static kCGWindowOwnerPID: CFTypeRef;
+    static kCGWindowAlpha: CFTypeRef;
 }
 
 #[link(name = "CoreFoundation", kind = "framework")]
@@ -55,39 +55,38 @@ extern "C" {
 const UTF8: u32 = 0x0800_0100;
 const NUMBER_DOUBLE: i32 = 13;
 
-/// True when some app window (not the menu bar, not our panel) covers this
-/// screen's top edge — i.e. a fullscreen/borderless game, so there is no bar to
-/// clear and the content can start at the very top.
-fn top_edge_covered(screen: NSRect, main_height: f64) -> bool {
+/// Height of the menu bar if it is actually drawn on this screen. With the
+/// bar set to auto-hide, `visibleFrame` reports no reservation while the bar
+/// still draws over the top of windows — so the bar window itself is the only
+/// reliable signal.
+fn visible_menu_bar_height(screen: NSRect, main_height: f64) -> Option<f64> {
     let sx = screen.origin.x;
     let sy = main_height - (screen.origin.y + screen.size.height);
     let sw = screen.size.width;
     unsafe {
         let list = CGWindowListCopyWindowInfo(1, 0);
         if list.is_null() {
-            return false;
+            return None;
         }
-        let mut covered = false;
+        let mut height: Option<f64> = None;
         for index in 0..CFArrayGetCount(list) {
             let window = CFArrayGetValueAtIndex(list, index);
-            let layer = dict_number(window, kCGWindowLayer).unwrap_or(0.0);
-            if layer == 24.0 || layer < 0.0 {
-                continue; // menu bar / desktop
+            if dict_number(window, kCGWindowLayer).unwrap_or(0.0) != 24.0 {
+                continue;
             }
-            if let Some(pid) = dict_number(window, kCGWindowOwnerPID) {
-                if pid as u32 == std::process::id() {
-                    continue;
-                }
+            if dict_number(window, kCGWindowAlpha).unwrap_or(0.0) <= 0.5 {
+                continue;
             }
-            if let Some((x, y, w, _h)) = dict_bounds(window) {
-                if x <= sx + 2.0 && y <= sy + 2.0 && x + w >= sx + sw - 2.0 {
-                    covered = true;
-                    break;
-                }
+            let Some((x, y, w, h)) = dict_bounds(window) else {
+                continue;
+            };
+            let overlaps_x = x < sx + sw && x + w > sx;
+            if overlaps_x && y <= sy + 2.0 && (15.0..=80.0).contains(&h) {
+                height = Some(height.map_or(h, |current: f64| current.max(h)));
             }
         }
         CFRelease(list);
-        covered
+        height
     }
 }
 
@@ -422,18 +421,14 @@ fn geometry(mtm: MainThreadMarker) -> (NSRect, NSRect, f64) {
     // app has hidden the bar, which left a 30 px gap at the top. Only inset when
     // the bar is actually visible and on this screen.
     let full_top = full.origin.y + full.size.height;
-    let visible_top = visible.origin.y + visible.size.height;
-    let reserved = (full_top - visible_top).max(0.0);
     let main_height = NSScreen::mainScreen(mtm)
         .map(|main| main.frame().size.height)
         .unwrap_or(0.0);
     // With a game covering the bar there is nothing to clear, so start at the
     // very top; otherwise keep the menu-bar strip inside the panel.
-    let content_top = if top_edge_covered(full, main_height) {
-        0.0
-    } else {
-        reserved
-    };
+    // Clear the bar only when it is actually drawn on this screen; over a
+    // fullscreen game there is no bar and the content starts at the very top.
+    let content_top = visible_menu_bar_height(full, main_height).unwrap_or(0.0);
 
     // The window is always flush with the true screen top. The menu-bar strip
     // is reserved *inside* the panel instead: when a bar is present it covers
