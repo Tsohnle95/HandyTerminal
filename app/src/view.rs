@@ -52,6 +52,11 @@ define_class!(
         fn key_down(&self, event: &NSEvent) {
             handle_key(self, event);
         }
+
+        #[unsafe(method(scrollWheel:))]
+        fn scroll_wheel(&self, event: &NSEvent) {
+            handle_wheel(event);
+        }
     }
 );
 
@@ -60,6 +65,8 @@ thread_local! {
     static METRICS: RefCell<Option<Metrics>> = const { RefCell::new(None) };
     /// Menu-bar strip reserved at the top of the panel; content starts below.
     static CONTENT_TOP: Cell<f64> = const { Cell::new(0.0) };
+    /// Fractional wheel lines not yet applied to the scrollback.
+    static SCROLL_ACC: RefCell<f64> = const { RefCell::new(0.0) };
 }
 
 /// Set the top content offset (the menu-bar strip for the current display).
@@ -284,6 +291,30 @@ fn draw_text(text: &str, point: NSPoint, font: &NSFont, color: &NSColor) {
     attributed.drawAtPoint(point);
 }
 
+/// Wheel/trackpad scrolling over the grid. Positive scrollingDeltaY moves
+/// toward older output; typing later snaps back to the live bottom.
+fn handle_wheel(event: &NSEvent) {
+    let delta = event.scrollingDeltaY();
+    if delta == 0.0 {
+        return;
+    }
+    let cell_h = metrics().map(|m| m.cell_h).unwrap_or(16.0);
+    let lines = if event.hasPreciseScrollingDeltas() {
+        delta / cell_h
+    } else {
+        delta
+    };
+    SCROLL_ACC.with(|acc| {
+        let mut acc = acc.borrow_mut();
+        *acc += lines;
+        let whole = acc.trunc();
+        if whole.abs() >= 1.0 {
+            *acc -= whole;
+            crate::term::scroll(whole as i32);
+        }
+    });
+}
+
 fn handle_key(view: &HTermView, event: &NSEvent) {
     let modifiers = event.modifierFlags();
     if modifiers.contains(NSEventModifierFlags::Command) {
@@ -314,6 +345,8 @@ fn handle_key(view: &HTermView, event: &NSEvent) {
 
     let bytes = encode_key(event, modifiers);
     if !bytes.is_empty() {
+        // Typing means the user is back at the prompt, not reading history.
+        crate::term::scroll_to_bottom();
         crate::term::write(&bytes);
     }
 }
@@ -328,6 +361,7 @@ fn paste_clipboard() {
     if text.is_empty() {
         return;
     }
+    crate::term::scroll_to_bottom();
     if crate::term::bracketed_paste() {
         let mut payload = String::with_capacity(text.len() + 12);
         payload.push_str("\x1b[200~");

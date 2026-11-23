@@ -506,6 +506,40 @@ pub fn toggle_from_hotkey() {
     }
 }
 
+/// Height of the main screen, used to convert CG event coordinates (top-left)
+/// into AppKit coordinates (bottom-left).
+pub fn main_screen_height() -> f64 {
+    MainThreadMarker::new()
+        .and_then(|mtm| NSScreen::mainScreen(mtm))
+        .map(|screen| screen.frame().size.height)
+        .unwrap_or(0.0)
+}
+
+pub fn is_shown() -> bool {
+    PANEL.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .map(|panel| panel.borrow().shown)
+            .unwrap_or(false)
+    })
+}
+
+/// AppKit screen coordinates.
+pub fn contains_point(x: f64, y: f64) -> bool {
+    PANEL.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .map(|panel| {
+                let frame = panel.borrow().window.frame();
+                x >= frame.origin.x
+                    && x < frame.origin.x + frame.size.width
+                    && y >= frame.origin.y
+                    && y < frame.origin.y + frame.size.height
+            })
+            .unwrap_or(false)
+    })
+}
+
 pub fn debug_state_pair() -> (f64, f64) {
     PANEL.with(|slot| {
         let slot = slot.borrow();

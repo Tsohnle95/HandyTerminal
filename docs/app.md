@@ -60,6 +60,15 @@ the key as used, so a tap still types. Momentum ticks are swallowed; synthetic
 replay events are tagged so the tap ignores them. The tap needs Accessibility and
 Input Monitoring; without them the app still runs and retries every 2 s.
 
+## Scrollback
+
+Wheel/trackpad scrolling over the open panel moves through the 2000-line history
+(`Term::scroll_display`); typing or pasting snaps back to the live bottom and the
+cursor is hidden while scrolled back. Because the panel is non-activating, AppKit
+may not deliver wheel events to it, so the global event tap also handles them: if
+the pointer is inside the open panel's frame it scrolls the terminal and swallows
+the event, which also stops the app underneath from scrolling instead.
+
 ## Paste
 
 ⌘V reads `NSPasteboardTypeString` and writes it to the active tab. When the

@@ -16,6 +16,12 @@ type CFRunLoopSourceRef = *mut c_void;
 type CFRunLoopRef = *mut c_void;
 type CFStringRef = *mut c_void;
 
+#[repr(C)]
+struct CGPoint {
+    x: f64,
+    y: f64,
+}
+
 type CGEventTapCallBack =
     unsafe extern "C" fn(CGEventTapProxy, u32, CGEventRef, *mut c_void) -> CGEventRef;
 
@@ -57,6 +63,7 @@ extern "C" {
     fn CGEventTapEnable(tap: CFMachPortRef, enable: bool);
     fn CGEventGetIntegerValueField(event: CGEventRef, field: u32) -> i64;
     fn CGEventGetFlags(event: CGEventRef) -> u64;
+    fn CGEventGetLocation(event: CGEventRef) -> CGPoint;
     fn CGEventCreateKeyboardEvent(source: *mut c_void, key: u16, key_down: bool) -> CGEventRef;
     fn CGEventCreateScrollWheelEvent2(
         source: *mut c_void,
@@ -69,6 +76,7 @@ extern "C" {
     fn CGEventSetIntegerValueField(event: CGEventRef, field: u32, value: i64);
     fn CGEventPost(tap: u32, event: CGEventRef);
     fn CGEventSetFlags(event: CGEventRef, flags: u64);
+    fn CGEventSourceKeyState(state: i32, key: u16) -> bool;
     fn CGPreflightListenEventAccess() -> bool;
     fn CGRequestListenEventAccess() -> bool;
     fn CGPreflightPostEventAccess() -> bool;
@@ -103,6 +111,7 @@ struct GestureState {
     accumulated: f64,
     sign: i32,
     shift: bool,
+    scroll_px: f64,
 }
 
 thread_local! {
@@ -210,6 +219,34 @@ unsafe fn key_up(event: CGEventRef) -> CGEventRef {
         was
     });
     if !held {
+        // The panel is a non-activating panel, so AppKit may not deliver wheel
+        // events to it. The tap sees every scroll: while the pointer is over
+        // the open panel, scroll its scrollback and swallow the event so the
+        // app underneath does not scroll instead.
+        if crate::panel::is_shown() {
+            let location = unsafe { CGEventGetLocation(event) };
+            let main_height = crate::panel::main_screen_height();
+            if crate::panel::contains_point(location.x, main_height - location.y) {
+                let mut delta =
+                    unsafe { CGEventGetIntegerValueField(event, FIELD_POINT_DELTA_AXIS1) } as f64;
+                if delta == 0.0 {
+                    delta = unsafe { CGEventGetIntegerValueField(event, FIELD_DELTA_AXIS1) } as f64;
+                }
+                if delta != 0.0 {
+                    let lines = STATE.with(|slot| {
+                        let mut state = slot.borrow_mut();
+                        state.scroll_px += delta;
+                        let lines = (state.scroll_px / 18.0).trunc();
+                        state.scroll_px -= lines * 18.0;
+                        lines as i32
+                    });
+                    if lines != 0 {
+                        crate::term::scroll(lines);
+                    }
+                }
+                return std::ptr::null_mut();
+            }
+        }
         return event;
     }
     if !used {
@@ -219,6 +256,17 @@ unsafe fn key_up(event: CGEventRef) -> CGEventRef {
 }
 
 unsafe fn scroll(event: CGEventRef) -> CGEventRef {
+    // If a key-up was ever missed, `held` would stay true and every scroll
+    // would toggle the panel instead of scrolling the terminal. Trust the
+    // physical key state over our own bookkeeping.
+    if unsafe { CGEventSourceKeyState(1, KEY_GRAVE) } == false {
+        let was_held = STATE.with(|slot| slot.borrow().held);
+        if was_held {
+            STATE.with(|slot| slot.borrow_mut().held = false);
+            eprintln!("[gesture] released stale hold");
+        }
+        return event;
+    }
     let (held, momentum, phase) = STATE.with(|slot| {
         let state = slot.borrow();
         (
@@ -228,6 +276,34 @@ unsafe fn scroll(event: CGEventRef) -> CGEventRef {
         )
     });
     if !held {
+        // The panel is a non-activating panel, so AppKit may not deliver wheel
+        // events to it. The tap sees every scroll: while the pointer is over
+        // the open panel, scroll its scrollback and swallow the event so the
+        // app underneath does not scroll instead.
+        if crate::panel::is_shown() {
+            let location = unsafe { CGEventGetLocation(event) };
+            let main_height = crate::panel::main_screen_height();
+            if crate::panel::contains_point(location.x, main_height - location.y) {
+                let mut delta =
+                    unsafe { CGEventGetIntegerValueField(event, FIELD_POINT_DELTA_AXIS1) } as f64;
+                if delta == 0.0 {
+                    delta = unsafe { CGEventGetIntegerValueField(event, FIELD_DELTA_AXIS1) } as f64;
+                }
+                if delta != 0.0 {
+                    let lines = STATE.with(|slot| {
+                        let mut state = slot.borrow_mut();
+                        state.scroll_px += delta;
+                        let lines = (state.scroll_px / 18.0).trunc();
+                        state.scroll_px -= lines * 18.0;
+                        lines as i32
+                    });
+                    if lines != 0 {
+                        crate::term::scroll(lines);
+                    }
+                }
+                return std::ptr::null_mut();
+            }
+        }
         return event;
     }
     // Inertial ticks after the fingers left; a fresh phase is accepted so the

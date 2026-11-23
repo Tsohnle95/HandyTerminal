@@ -332,6 +332,43 @@ pub fn select(index: usize) -> bool {
     true
 }
 
+/// Scroll the active tab's viewport (positive = back into history).
+pub fn scroll(lines: i32) {
+    if lines == 0 {
+        return;
+    }
+    if let Some(session) = active_session() {
+        if let Ok(mut terminal) = session.terminal.lock() {
+            terminal
+                .term
+                .scroll_display(alacritty_terminal::grid::Scroll::Delta(lines));
+        }
+        request_redraw();
+    }
+}
+
+/// Current scrollback offset (0 = live bottom), for diagnostics/tests.
+pub fn display_offset() -> Option<usize> {
+    active_session().and_then(|session| {
+        session
+            .terminal
+            .lock()
+            .ok()
+            .map(|t| t.term.renderable_content().display_offset)
+    })
+}
+
+/// Jump the active tab back to the live output.
+pub fn scroll_to_bottom() {
+    if let Some(session) = active_session() {
+        if let Ok(mut terminal) = session.terminal.lock() {
+            terminal
+                .term
+                .scroll_display(alacritty_terminal::grid::Scroll::Bottom);
+        }
+    }
+}
+
 pub fn write(bytes: &[u8]) {
     let Some(session) = active_session() else {
         return;
@@ -434,17 +471,20 @@ pub fn snapshot(rows: usize) -> Snapshot {
     };
 
     let content = terminal.term.renderable_content();
+    // Rows are relative to the current scrollback offset; history lines are
+    // negative, so shift by the offset before mapping to a viewport row.
+    let offset = content.display_offset as i32;
     let mut snapshot = Snapshot::empty();
     let mut current: Option<Run> = None;
 
     for indexed in content.display_iter {
         let point = indexed.point;
         let cell = indexed.cell;
-        let line = point.line.0;
-        if line < 0 || line as usize >= rows {
+        let row = point.line.0 + offset;
+        if row < 0 || row as usize >= rows {
             continue;
         }
-        let row = line as usize;
+        let row = row as usize;
         let col = point.column.0;
 
         if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
@@ -500,9 +540,10 @@ pub fn snapshot(rows: usize) -> Snapshot {
         snapshot.runs.push(run);
     }
 
-    let cursor = content.cursor.point;
-    if cursor.line.0 >= 0 && (cursor.line.0 as usize) < rows {
-        snapshot.cursor = Some((cursor.line.0 as usize, cursor.column.0));
+    // The cursor only belongs on screen at the live bottom.
+    let cursor_row = content.cursor.point.line.0 + offset;
+    if cursor_row >= 0 && (cursor_row as usize) < rows {
+        snapshot.cursor = Some((cursor_row as usize, content.cursor.point.column.0));
     }
     snapshot
 }

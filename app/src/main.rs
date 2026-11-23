@@ -30,6 +30,7 @@ struct StartupOptions {
     motion_test: bool,
     dead_test: bool,
     cwd_test: bool,
+    scroll_test: bool,
     duration_ms: Option<f64>,
 }
 
@@ -128,6 +129,24 @@ fn main() {
             eprintln!("[panel-test] frame origin=({x:.0},{y:.0})");
         });
         panel::after(9.0, || std::process::exit(0));
+    }
+    if options.scroll_test {
+        panel::after(0.6, panel::request_show);
+        panel::after(1.4, || {
+            crate::term::scroll(20);
+            eprintln!(
+                "[scroll-test] offset after up={:?}",
+                crate::term::display_offset()
+            );
+        });
+        panel::after(2.2, || {
+            crate::term::scroll_to_bottom();
+            eprintln!(
+                "[scroll-test] offset after bottom={:?}",
+                crate::term::display_offset()
+            );
+        });
+        panel::after(6.0, || std::process::exit(0));
     }
     if options.cwd_test {
         panel::after(0.6, panel::request_show);
@@ -261,6 +280,7 @@ fn startup_options() -> StartupOptions {
                         "motion_test" => options.motion_test = value == "1" || value == "true",
                         "dead_test" => options.dead_test = value == "1" || value == "true",
                         "cwd_test" => options.cwd_test = value == "1" || value == "true",
+                        "scroll_test" => options.scroll_test = value == "1" || value == "true",
                         "duration_ms" => options.duration_ms = value.parse().ok(),
                         "log" => options.log = Some(value.to_string()),
                         _ => {}
