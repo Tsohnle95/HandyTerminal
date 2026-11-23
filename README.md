@@ -56,6 +56,7 @@ running.
 | ⌘T | new tab |
 | ⌘W | close the active tab (only that shell) |
 | ⌘1 … ⌘9 | select tab |
+| ⌘V | paste (bracketed paste when the shell enables it) |
 
 ## Project layout
 

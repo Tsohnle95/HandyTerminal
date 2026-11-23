@@ -12,7 +12,7 @@ terminal, no Hammerspoon, and no AppleScript/Accessibility window automation.
 | Window, geometry, reveal, focus | `app/src/panel.rs` | borderless `HTPanel`, top-anchored mask, focus capture/restore |
 | Gesture | `app/src/gesture.rs` | consuming `CGEventTap`, hold `` ` ``/`~` + scroll, replay, momentum |
 | Sessions | `app/src/term.rs` | PTY per tab, `alacritty_terminal` grid, cwd, tab registry |
-| Drawing and input | `app/src/view.rs` | CoreText runs, tab strip, key encoding, ⌘T/⌘W/⌘1-9 |
+| Drawing and input | `app/src/view.rs` | CoreText runs, tab strip, key encoding, ⌘T/⌘W/⌘V/⌘1-9 |
 | Optional hotkey | `app/src/hotkey.rs` | Carbon chord, **off by default** |
 | Bundle/install | `app/scripts/bundle.sh` | build, sign, `.app`, optional `/Applications` install |
 
@@ -57,6 +57,14 @@ one pixel issues one command per hold: down = show, up = hide. Any scroll marks
 the key as used, so a tap still types. Momentum ticks are swallowed; synthetic
 replay events are tagged so the tap ignores them. The tap needs Accessibility and
 Input Monitoring; without them the app still runs and retries every 2 s.
+
+## Paste
+
+⌘V reads `NSPasteboardTypeString` and writes it to the active tab. When the
+terminal is in bracketed-paste mode (shells and TUIs enable it) the text is
+wrapped in `ESC[200~ … ESC[201~`; otherwise newlines are normalized to carriage
+returns so a multi-line paste submits. Copy (⌘C) is not implemented yet because
+there is no mouse selection.
 
 ## Sessions and tabs
 

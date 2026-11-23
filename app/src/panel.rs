@@ -14,9 +14,9 @@ use objc2::runtime::AnyObject;
 use objc2::ClassType;
 use objc2::{define_class, msg_send, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
-    NSApplication, NSBackingStoreType, NSColor, NSEvent, NSScreen, NSView,
+    NSApplication, NSBackingStoreType, NSColor, NSEvent, NSPanel, NSScreen, NSView,
     NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView,
-    NSPanel, NSWindowCollectionBehavior, NSWindowStyleMask, NSWorkspace,
+    NSWindowCollectionBehavior, NSWindowStyleMask, NSWorkspace,
 };
 use objc2_core_graphics::CGColor;
 use objc2_foundation::{NSNumber, NSPoint, NSRect, NSSize, NSString};

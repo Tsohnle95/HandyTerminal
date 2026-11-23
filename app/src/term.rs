@@ -373,6 +373,20 @@ pub fn resize(cols: u16, rows: u16) {
     request_redraw();
 }
 
+/// Whether the active tab has bracketed paste enabled (shells/TUIs set this).
+pub fn bracketed_paste() -> bool {
+    use alacritty_terminal::term::TermMode;
+    active_session()
+        .and_then(|session| {
+            session
+                .terminal
+                .lock()
+                .ok()
+                .map(|t| t.term.mode().contains(TermMode::BRACKETED_PASTE))
+        })
+        .unwrap_or(false)
+}
+
 pub fn app_cursor_keys() -> bool {
     use alacritty_terminal::term::TermMode;
     active_session()

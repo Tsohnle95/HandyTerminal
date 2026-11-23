@@ -8,7 +8,8 @@ use objc2::runtime::AnyObject;
 use objc2::{define_class, msg_send, AllocAnyThread, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
     NSAttributedStringNSStringDrawing, NSBezierPath, NSColor, NSEvent, NSEventModifierFlags,
-    NSFont, NSFontAttributeName, NSForegroundColorAttributeName, NSStringDrawing, NSView,
+    NSFont, NSFontAttributeName, NSForegroundColorAttributeName, NSPasteboard,
+    NSPasteboardTypeString, NSStringDrawing, NSView,
 };
 use objc2_foundation::{
     NSDictionary, NSMutableAttributedString, NSPoint, NSRange, NSRect, NSSize, NSString,
@@ -296,6 +297,10 @@ fn handle_key(view: &HTermView, event: &NSEvent) {
                 close_active_tab(view);
                 return;
             }
+            if text == "v" {
+                paste_clipboard();
+                return;
+            }
             if let Some(digit) = text.chars().next().and_then(|ch| ch.to_digit(10)) {
                 if (1..=9).contains(&digit) {
                     if crate::term::select(digit as usize - 1) {
@@ -310,6 +315,29 @@ fn handle_key(view: &HTermView, event: &NSEvent) {
     let bytes = encode_key(event, modifiers);
     if !bytes.is_empty() {
         crate::term::write(&bytes);
+    }
+}
+
+/// Paste the general pasteboard into the active tab, honouring bracketed paste.
+fn paste_clipboard() {
+    let pasteboard = NSPasteboard::generalPasteboard();
+    let Some(text) = (unsafe { pasteboard.stringForType(NSPasteboardTypeString) }) else {
+        return;
+    };
+    let text = text.to_string();
+    if text.is_empty() {
+        return;
+    }
+    if crate::term::bracketed_paste() {
+        let mut payload = String::with_capacity(text.len() + 12);
+        payload.push_str("\x1b[200~");
+        payload.push_str(&text);
+        payload.push_str("\x1b[201~");
+        crate::term::write(payload.as_bytes());
+    } else {
+        // Plain paste: a pasted newline must submit, i.e. carriage return.
+        let normalized = text.replace("\r\n", "\r").replace('\n', "\r");
+        crate::term::write(normalized.as_bytes());
     }
 }
 
