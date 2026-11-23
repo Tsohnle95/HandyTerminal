@@ -312,6 +312,10 @@ on mid-gesture (scrolls in password fields must not be swallowed).
 - Operational note for agents: never `pkill -f HandyTerminal.app/...` broadly;
   it kills the installed app the user is using. Target only
   `target/HandyTerminal.app` in tests and relaunch /Applications afterwards.
+- Shell spawn is `-l -i` (interactive login) with explicit HOME/SHELL: a
+  login-only shell skips `~/.zshrc`, so PATH additions (cargo/node/opencode/bun)
+  were missing and scripts ran without the user's build environment. Verified
+  that `/tmp/shellenv.txt` from inside the panel lists cargo, node and opencode.
 - Remaining: nothing blocking; optional Metal renderer and backdrop-blur
   lightening during motion if frame drops appear under extreme GPU load.
 - **Next action:** user feel check (direction/flip, momentum). Then: fix the
