@@ -67,6 +67,7 @@ thread_local! {
     static CONTENT_TOP: Cell<f64> = const { Cell::new(0.0) };
     /// Fractional wheel lines not yet applied to the scrollback.
     static SCROLL_ACC: RefCell<f64> = const { RefCell::new(0.0) };
+    static LAST_DRAW: Cell<Option<std::time::Instant>> = const { Cell::new(None) };
 }
 
 /// Set the top content offset (the menu-bar strip for the current display).
@@ -165,6 +166,15 @@ fn measure() -> Metrics {
 }
 
 fn draw(view: &HTermView) {
+    LAST_DRAW.with(|cell| {
+        if let Some(last) = cell.get() {
+            let idle = last.elapsed().as_secs_f32();
+            if idle > 1.0 {
+                eprintln!("[draw] repaint after {idle:.1}s idle");
+            }
+        }
+        cell.set(Some(std::time::Instant::now()));
+    });
     let bounds = view.bounds();
     let Some(metrics) = metrics() else { return };
 

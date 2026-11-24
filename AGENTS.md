@@ -84,6 +84,11 @@ does not compile or run the app.
 - **Tabs are independent sessions.** Closing/retiring one sends `SIGHUP` to its
   shell group and only that session; the active index moves to a live tab. The
   last tab closing hides the panel; the next show spawns a shell.
+- **Never let the app nap.** The panel never activates the app, so macOS can App
+  Nap/throttle it; a `NSProcessInfo` user-initiated activity is held for the app
+  lifetime. Removing it makes the terminal appear frozen while the shell
+  continues. `[pty] output after …` and `[draw] repaint after …` log lines
+  distinguish missing output from missing repaints.
 - **Trusted local input.** The configured shell and any `test.conf` command are
   executable code. Treat them as trusted local input; do not log environment
   values or secrets.

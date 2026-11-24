@@ -194,10 +194,22 @@ fn spawn_session(cols: u16, rows: u16, command: Option<&str>) -> Result<usize, S
     let reader_session = session.clone();
     std::thread::spawn(move || {
         let mut buffer = [0u8; 16 * 1024];
+        let mut last_read = std::time::Instant::now();
         loop {
             match reader.read(&mut buffer) {
                 Ok(0) => break,
                 Ok(count) => {
+                    // After an idle gap, record that output arrived; this makes a
+                    // "frozen screen" distinguishable from "the shell printed
+                    // nothing" in the log.
+                    if last_read.elapsed().as_secs_f32() > 1.0 {
+                        eprintln!(
+                            "[pty] output after {:.1}s idle ({} bytes)",
+                            last_read.elapsed().as_secs_f32(),
+                            count
+                        );
+                    }
+                    last_read = std::time::Instant::now();
                     if let Ok(mut terminal) = reader_session.terminal.lock() {
                         let Terminal { term, parser } = &mut *terminal;
                         parser.advance(term, &buffer[..count]);

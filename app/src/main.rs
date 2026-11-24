@@ -14,7 +14,7 @@ use std::env;
 
 use objc2::MainThreadMarker;
 use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy, NSRunningApplication};
-use objc2_foundation::{NSBundle, NSString};
+use objc2_foundation::{NSActivityOptions, NSBundle, NSProcessInfo, NSString};
 
 #[derive(Default)]
 struct StartupOptions {
@@ -54,6 +54,16 @@ fn main() {
 
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+
+    // The panel never activates the app, so macOS may treat it as an idle
+    // background app and App Nap it: PTY output still arrives, but the main
+    // queue (and therefore repaints) is throttled, which looks like a frozen
+    // terminal. Hold a user-initiated activity for the app's lifetime.
+    let activity = NSProcessInfo::processInfo().beginActivityWithOptions_reason(
+        NSActivityOptions::UserInitiatedAllowingIdleSystemSleep,
+        &NSString::from_str("HandyTerminal keeps a live drop-down terminal"),
+    );
+    std::mem::forget(activity);
 
     // Enforce a single instance: two copies would each own a tap and a panel,
     // so one gesture could show in one and hide in the other.

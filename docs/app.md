@@ -122,6 +122,19 @@ item, `tccutil reset Accessibility com.tssohnle.handyterminal` and
 `tccutil reset ListenEvent com.tssohnle.handyterminal`, and delete
 `~/Library/Logs/HandyTerminal.log`.
 
+## App Nap and repainting
+
+The panel is a non-activating panel, so the app is never the active application.
+macOS may therefore treat it as an idle background app and App Nap it: PTY output
+still arrives, but the main queue (repaints) can be throttled, which looks like a
+frozen terminal. The app holds a `NSProcessInfo` user-initiated activity for its
+lifetime to prevent that.
+
+The log also records two things that separate "the shell printed nothing" from
+"the screen was not repainting": `[pty] output after …` when a read resumes after
+an idle gap, and `[draw] repaint after …` when the view paints after an idle gap.
+If a future freeze is reported, check those lines before suspecting the shell.
+
 ## Diagnostics
 
 - Log: `~/Library/Logs/HandyTerminal.log` (stderr redirected at startup;
