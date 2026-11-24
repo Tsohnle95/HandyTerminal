@@ -47,8 +47,10 @@ const FLAG_COMMAND: u64 = 1 << 20;
 const FLAG_FN: u64 = 1 << 23;
 
 const SYNTHETIC_TAG: i64 = 0x4854_4D31;
-/// The Lua default. Any scroll while held is a deliberate gesture.
-const SCROLL_THRESHOLD: f64 = 1.0;
+/// Pixels of accumulated scroll before the direction is considered deliberate.
+/// Small enough to feel immediate, large enough that trackpad jitter or inertia
+/// cannot flip the panel by accident.
+const SCROLL_THRESHOLD: f64 = 24.0;
 
 #[link(name = "CoreGraphics", kind = "framework")]
 extern "C" {
@@ -107,7 +109,10 @@ static REQUESTED: AtomicBool = AtomicBool::new(false);
 struct GestureState {
     held: bool,
     used: bool,
-    fired: bool,
+    /// Last direction that produced a command this hold: -1 show, 1 hide.
+    /// A new command needs the opposite direction, so the panel can be opened
+    /// and closed within one hold without releasing the key.
+    last_dir: i32,
     accumulated: f64,
     sign: i32,
     shift: bool,
@@ -199,7 +204,7 @@ unsafe fn key_down(event: CGEventRef) -> CGEventRef {
         let mut state = slot.borrow_mut();
         state.held = true;
         state.used = false;
-        state.fired = false;
+        state.last_dir = 0;
         state.accumulated = 0.0;
         state.sign = 0;
         state.shift = flags & FLAG_SHIFT != 0;
@@ -323,10 +328,6 @@ unsafe fn scroll(event: CGEventRef) -> CGEventRef {
         let mut state = slot.borrow_mut();
         // Any scroll during the hold suppresses the backtick replay.
         state.used = true;
-        // One command per hold: further scrolls are swallowed until release.
-        if state.fired {
-            return None;
-        }
         if delta == 0 {
             return None;
         }
@@ -341,8 +342,15 @@ unsafe fn scroll(event: CGEventRef) -> CGEventRef {
             return None;
         }
         // Negative accumulation = content scrolls down = show (natural trackpads).
-        state.fired = true;
-        Some(state.accumulated < 0.0)
+        let direction = if state.accumulated < 0.0 { -1 } else { 1 };
+        state.accumulated = 0.0;
+        // Repeat scrolling in the same direction is a no-op; reversing direction
+        // in the same hold issues the opposite command.
+        if direction == state.last_dir {
+            return None;
+        }
+        state.last_dir = direction;
+        Some(direction < 0)
     });
 
     if let Some(show) = action {

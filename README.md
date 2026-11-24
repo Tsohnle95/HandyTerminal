@@ -51,7 +51,7 @@ running.
 | Input | Result |
 |---|---|
 | hold `` ` `` or `~`, scroll down | open the panel |
-| hold `` ` `` or `~`, scroll up | close the panel |
+| hold `` ` `` or `~`, scroll up | close the panel (reverse direction without releasing) |
 | tap `` ` `` / `~` | type the character |
 | ⌘T | new tab |
 | ⌘W | close the active tab (only that shell) |

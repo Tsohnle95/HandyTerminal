@@ -54,11 +54,15 @@ the panel rather than leaving it invisible.
 ## Gesture
 
 A consuming session-level event tap watches `` ` `` key downs/ups and scroll
-wheels. Holding `` ` `` (or `~`, shift is preserved) and scrolling by at least
-one pixel issues one command per hold: down = show, up = hide. Any scroll marks
-the key as used, so a tap still types. Momentum ticks are swallowed; synthetic
-replay events are tagged so the tap ignores them. The tap needs Accessibility and
-Input Monitoring; without them the app still runs and retries every 2 s.
+wheels. Holding `` ` `` (or `~`, shift is preserved) and scrolling is a gesture:
+down = show, up = hide, and the direction can be reversed **within the same
+hold** — you can drop the panel and send it back up without releasing the key.
+Direction is deliberate at 24 px of accumulated scroll; same-direction repeats
+and trackpad jitter are ignored, so one gesture cannot chatter the panel. Any
+scroll marks the key as used, so a tap still types. Momentum ticks are swallowed;
+synthetic replay events are tagged so the tap ignores them. The tap needs
+Accessibility and Input Monitoring; without them the app still runs and retries
+every 2 s.
 
 ## Scrollback
 

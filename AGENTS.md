@@ -77,6 +77,10 @@ does not compile or run the app.
   `CABasicAnimation` (linear, 260 ms), refreshed for the current screen/size on
   every show. The mask's model height is full before the animation, so a skipped
   animation shows the panel instead of hiding it.
+- **One gesture, reversible.** Hold `` ` ``/`~` and scroll: down shows, up
+  hides, and reversing direction works inside the same hold. Only a direction
+  change issues a command (24 px accumulated); same-direction repeats and
+  momentum must never toggle the panel.
 - **Tabs are independent sessions.** Closing/retiring one sends `SIGHUP` to its
   shell group and only that session; the active index moves to a live tab. The
   last tab closing hides the panel; the next show spawns a shell.
