@@ -31,6 +31,7 @@ struct StartupOptions {
     dead_test: bool,
     cwd_test: bool,
     scroll_test: bool,
+    no_gesture: bool,
     duration_ms: Option<f64>,
 }
 
@@ -105,13 +106,15 @@ fn main() {
         None => eprintln!("[hotkey] disabled (gesture only)"),
     }
 
-    if gesture::install() {
-        eprintln!("[gesture] tap installed (hold ` or ~ + scroll)");
-    } else {
-        eprintln!(
-            "[gesture] no Accessibility yet; enable HandyTerminal in System Settings >              Privacy & Security > Accessibility, then it starts on its own"
-        );
-        retry_gesture();
+    if !options.no_gesture {
+        if gesture::install() {
+            eprintln!("[gesture] tap installed (hold ` or ~ + scroll)");
+        } else {
+            eprintln!(
+                "[gesture] no Accessibility yet; enable HandyTerminal in System Settings >              Privacy & Security > Accessibility, then it starts on its own"
+            );
+            retry_gesture();
+        }
     }
 
     // Hammerspoon still owns Cmd+Opt+` while the Lua module is loaded; the
@@ -291,6 +294,7 @@ fn startup_options() -> StartupOptions {
                         "dead_test" => options.dead_test = value == "1" || value == "true",
                         "cwd_test" => options.cwd_test = value == "1" || value == "true",
                         "scroll_test" => options.scroll_test = value == "1" || value == "true",
+                        "no_gesture" => options.no_gesture = value == "1" || value == "true",
                         "duration_ms" => options.duration_ms = value.parse().ok(),
                         "log" => options.log = Some(value.to_string()),
                         _ => {}

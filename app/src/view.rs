@@ -55,13 +55,55 @@ define_class!(
 
         #[unsafe(method(scrollWheel:))]
         fn scroll_wheel(&self, event: &NSEvent) {
-            handle_wheel(event);
+            handle_wheel(self, event);
+        }
+
+        #[unsafe(method(mouseDown:))]
+        fn mouse_down(&self, event: &NSEvent) {
+            handle_mouse_down(self, event);
+        }
+
+        #[unsafe(method(mouseDragged:))]
+        fn mouse_dragged(&self, event: &NSEvent) {
+            handle_mouse_dragged(self, event);
+        }
+
+        #[unsafe(method(mouseUp:))]
+        fn mouse_up(&self, event: &NSEvent) {
+            handle_mouse_up(self, event);
+        }
+
+        #[unsafe(method(acceptsFirstMouse:))]
+        fn accepts_first_mouse(&self, _event: &NSEvent) -> bool {
+            true
         }
     }
 );
 
+#[derive(Clone, Copy)]
+struct Selection {
+    anchor_row: usize,
+    anchor_col: usize,
+    row: usize,
+    col: usize,
+}
+
+impl Selection {
+    fn ordered(&self) -> ((usize, usize), (usize, usize)) {
+        let anchor = (self.anchor_row, self.anchor_col);
+        let cursor = (self.row, self.col);
+        if anchor <= cursor {
+            (anchor, cursor)
+        } else {
+            (cursor, anchor)
+        }
+    }
+}
+
 thread_local! {
     static VIEW: RefCell<Option<Retained<HTermView>>> = const { RefCell::new(None) };
+    static SELECTION: RefCell<Option<Selection>> = const { RefCell::new(None) };
+    static DRAGGING: Cell<bool> = const { Cell::new(false) };
     static METRICS: RefCell<Option<Metrics>> = const { RefCell::new(None) };
     /// Menu-bar strip reserved at the top of the panel; content starts below.
     static CONTENT_TOP: Cell<f64> = const { Cell::new(0.0) };
@@ -222,6 +264,39 @@ fn draw(view: &HTermView) {
         NSBezierPath::fillRect(rect);
     }
 
+    if let Some(selection) = SELECTION.with(|slot| *slot.borrow()) {
+        let ((r0, c0), (r1, c1)) = selection.ordered();
+        let last_row = (rows as usize).saturating_sub(1);
+        let last_col = (cols as usize).saturating_sub(1);
+        for row in r0..=r1.min(last_row) {
+            let (a, b) = if row == r0 && row == r1 {
+                (c0, c1)
+            } else if row == r0 {
+                (c0, last_col)
+            } else if row == r1 {
+                (0, c1)
+            } else {
+                (0, last_col)
+            };
+            let a = a.min(last_col);
+            let b = b.min(last_col);
+            if b < a {
+                continue;
+            }
+            let rect = NSRect::new(
+                NSPoint::new(
+                    a as f64 * metrics.cell_w,
+                    top + TAB_BAR_H + row as f64 * metrics.cell_h,
+                ),
+                NSSize::new((b - a + 1) as f64 * metrics.cell_w, metrics.cell_h),
+            );
+            NSColor::selectedTextBackgroundColor()
+                .colorWithAlphaComponent(0.3)
+                .setFill();
+            NSBezierPath::fillRect(rect);
+        }
+    }
+
     for run in &snapshot.runs {
         let color = rgb_color(run.fg, 1.0);
         let font = if run.bold {
@@ -324,9 +399,191 @@ fn draw_text(text: &str, point: NSPoint, font: &NSFont, color: &NSColor) {
 
 /// Wheel/trackpad scrolling over the grid. Positive scrollingDeltaY moves
 /// toward older output; typing later snaps back to the live bottom.
-fn handle_wheel(event: &NSEvent) {
+fn cell_at(view: &HTermView, event: &NSEvent) -> Option<(usize, usize)> {
+    let point = view.convertPoint_fromView(event.locationInWindow(), None);
+    let top = content_top() + TAB_BAR_H;
+    if point.y < top || point.x < 0.0 {
+        return None;
+    }
+    let metrics = metrics()?;
+    let bounds = view.bounds();
+    let (cols, rows) = grid_dims(
+        bounds.size.width,
+        bounds.size.height,
+        content_top(),
+        &metrics,
+    );
+    let col = (point.x / metrics.cell_w).floor();
+    let row = ((point.y - top) / metrics.cell_h).floor();
+    if col < 0.0 || row < 0.0 {
+        return None;
+    }
+    let col = (col as usize).min(cols.saturating_sub(1) as usize);
+    let row = (row as usize).min(rows.saturating_sub(1) as usize);
+    Some((row, col))
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum MouseKind {
+    Press,
+    Release,
+    Drag,
+}
+
+fn send_mouse(view: &HTermView, event: &NSEvent, kind: MouseKind) {
+    let Some((row, col)) = cell_at(view, event) else {
+        return;
+    };
+    if kind == MouseKind::Drag && !crate::term::mouse_motion() {
+        return;
+    }
+    let button = match event.buttonNumber() {
+        1 => 1,
+        2 => 2,
+        _ => 0,
+    };
+    let mut code = button + if kind == MouseKind::Drag { 32 } else { 0 };
+    let flags = event.modifierFlags();
+    if flags.contains(NSEventModifierFlags::Shift) {
+        code += 4;
+    }
+    if flags.contains(NSEventModifierFlags::Option) {
+        code += 8;
+    }
+    if flags.contains(NSEventModifierFlags::Control) {
+        code += 16;
+    }
+    let sequence = if crate::term::sgr_mouse() {
+        let terminator = if kind == MouseKind::Release { 'm' } else { 'M' };
+        format!("\x1b[<{};{};{}{}", code, col + 1, row + 1, terminator)
+    } else {
+        let cb = char::from_u32(32 + code as u32).unwrap_or(' ');
+        let cx = char::from_u32(33 + col as u32).unwrap_or(' ');
+        let cy = char::from_u32(33 + row as u32).unwrap_or(' ');
+        format!("\x1b[M{cb}{cx}{cy}")
+    };
+    crate::term::write(sequence.as_bytes());
+}
+
+fn handle_mouse_down(view: &HTermView, event: &NSEvent) {
+    if let Some(window) = view.window() {
+        window.makeFirstResponder(Some(view));
+    }
+    if crate::term::mouse_reporting() {
+        send_mouse(view, event, MouseKind::Press);
+        return;
+    }
+    let Some((row, col)) = cell_at(view, event) else {
+        return;
+    };
+    let selection = if event.clickCount() == 2 {
+        crate::term::word_range(row, col).map(|(start, end)| Selection {
+            anchor_row: start.0,
+            anchor_col: start.1,
+            row: end.0,
+            col: end.1,
+        })
+    } else {
+        Some(Selection {
+            anchor_row: row,
+            anchor_col: col,
+            row,
+            col,
+        })
+    };
+    SELECTION.with(|slot| *slot.borrow_mut() = selection);
+    DRAGGING.set(true);
+    request_redraw();
+}
+
+fn handle_mouse_dragged(view: &HTermView, event: &NSEvent) {
+    if crate::term::mouse_reporting() {
+        send_mouse(view, event, MouseKind::Drag);
+        return;
+    }
+    if !DRAGGING.get() {
+        return;
+    }
+    let Some((row, col)) = cell_at(view, event) else {
+        return;
+    };
+    SELECTION.with(|slot| {
+        if let Some(selection) = slot.borrow_mut().as_mut() {
+            selection.row = row;
+            selection.col = col;
+        }
+    });
+    request_redraw();
+}
+
+fn handle_mouse_up(view: &HTermView, event: &NSEvent) {
+    if crate::term::mouse_reporting() {
+        send_mouse(view, event, MouseKind::Release);
+        return;
+    }
+    DRAGGING.set(false);
+    request_redraw();
+}
+
+fn copy_selection() {
+    let Some(selection) = SELECTION.with(|slot| *slot.borrow()) else {
+        return;
+    };
+    let ((r0, c0), (r1, c1)) = selection.ordered();
+    let text = crate::term::selection_text((r0, c0), (r1, c1));
+    if text.is_empty() {
+        return;
+    }
+    let pasteboard = NSPasteboard::generalPasteboard();
+    pasteboard.clearContents();
+    unsafe {
+        pasteboard.setString_forType(&NSString::from_str(&text), NSPasteboardTypeString);
+    }
+}
+
+fn select_all(view: &HTermView) {
+    let Some(metrics) = metrics() else {
+        return;
+    };
+    let bounds = view.bounds();
+    let (cols, rows) = grid_dims(
+        bounds.size.width,
+        bounds.size.height,
+        content_top(),
+        &metrics,
+    );
+    if cols == 0 || rows == 0 {
+        return;
+    }
+    SELECTION.with(|slot| {
+        *slot.borrow_mut() = Some(Selection {
+            anchor_row: 0,
+            anchor_col: 0,
+            row: rows as usize - 1,
+            col: cols as usize - 1,
+        });
+    });
+    request_redraw();
+}
+
+fn handle_wheel(view: &HTermView, event: &NSEvent) {
     let delta = event.scrollingDeltaY();
     if delta == 0.0 {
+        return;
+    }
+    if crate::term::mouse_reporting() {
+        if let Some((row, col)) = cell_at(view, event) {
+            let base = if delta > 0.0 { 64 } else { 65 };
+            let sequence = if crate::term::sgr_mouse() {
+                format!("\x1b[<{};{};{}M", base, col + 1, row + 1)
+            } else {
+                let cb = char::from_u32(32 + base as u32).unwrap_or(' ');
+                let cx = char::from_u32(33 + col as u32).unwrap_or(' ');
+                let cy = char::from_u32(33 + row as u32).unwrap_or(' ');
+                format!("\x1b[M{cb}{cx}{cy}")
+            };
+            crate::term::write(sequence.as_bytes());
+        }
         return;
     }
     let cell_h = metrics().map(|m| m.cell_h).unwrap_or(16.0);
@@ -363,6 +620,14 @@ fn handle_key(view: &HTermView, event: &NSEvent) {
                 paste_clipboard();
                 return;
             }
+            if text == "c" {
+                copy_selection();
+                return;
+            }
+            if text == "a" {
+                select_all(view);
+                return;
+            }
             if let Some(digit) = text.chars().next().and_then(|ch| ch.to_digit(10)) {
                 if (1..=9).contains(&digit) {
                     if crate::term::select(digit as usize - 1) {
@@ -378,6 +643,7 @@ fn handle_key(view: &HTermView, event: &NSEvent) {
     if !bytes.is_empty() {
         // Typing means the user is back at the prompt, not reading history.
         crate::term::scroll_to_bottom();
+        SELECTION.with(|slot| *slot.borrow_mut() = None);
         crate::term::write(&bytes);
     }
 }

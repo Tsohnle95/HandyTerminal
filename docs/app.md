@@ -64,6 +64,20 @@ synthetic replay events are tagged so the tap ignores them. The tap needs
 Accessibility and Input Monitoring; without them the app still runs and retries
 every 2 s.
 
+## Selection, copy, mouse
+
+Dragging in the grid selects text (anchored at the press, updated on drag); the
+selection is highlighted with the system selection color and ⌘C writes it to the
+pasteboard (trailing spaces trimmed, lines joined with newlines). Double-click
+selects a word; ⌘A selects the visible viewport; typing clears the selection.
+Selection works in viewport coordinates and is translated through the current
+scrollback offset when the text is read from the grid.
+
+When the running application enables mouse reporting (`TermMode::MOUSE_MODE`),
+presses, drags, releases and wheel events are sent as SGR (`ESC[<b;x;yM`) or
+legacy X10 sequences instead of selecting, so tmux/vim/htop mouse support works.
+Scrolling then goes to the application rather than the scrollback.
+
 ## Scrollback
 
 Wheel/trackpad scrolling over the open panel moves through the 2000-line history
@@ -165,9 +179,10 @@ shell.
 
 ## Known limits
 
-No Esc-to-hide or hide-on-blur yet, no IME, mouse selection/reporting, scrollback
-scrolling, images, or a user config file; the renderer is CoreText rather than
-Metal. The tab strip is always reserved (28 px) plus the menu-bar strip.
+No Esc-to-hide or hide-on-blur yet, no IME, no search, no images, and no user
+config file; the renderer is CoreText rather than Metal. The tab strip is always
+reserved (28 px) plus the menu-bar strip. Selection while an application is in
+mouse-reporting mode is not available (Shift-to-override is not implemented).
 
 ## Legacy
 

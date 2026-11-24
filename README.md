@@ -57,6 +57,9 @@ running.
 | ⌘W | close the active tab (only that shell) |
 | ⌘1 … ⌘9 | select tab |
 | ⌘V | paste (bracketed paste when the shell enables it) |
+| drag in the grid | select text; ⌘C copies it |
+| double-click | select a word |
+| ⌘A | select all visible text |
 | scroll over the panel | scroll through scrollback (typing returns to the live prompt) |
 
 ## Project layout

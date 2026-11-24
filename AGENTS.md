@@ -42,7 +42,7 @@ does not compile or run the app.
 | Panel/window | `app/src/panel.rs` | borderless `NSPanel`, geometry, mask reveal, non-activating focus, menu-bar strip |
 | Gesture | `app/src/gesture.rs` | consuming CGEventTap: hold `` ` ``/`~` + scroll, replay, momentum |
 | Terminal/sessions | `app/src/term.rs` | PTY spawn (interactive login shell), `alacritty_terminal` grid, cwd, tab registry, close/retire |
-| View/input | `app/src/view.rs` | tab strip + grid drawing (CoreText), key encoding, ⌘T/⌘W/⌘V/⌘1-9 |
+| View/input | `app/src/view.rs` | tab strip + grid drawing (CoreText), key encoding, selection/⌘C/⌘A, mouse reporting, ⌘T/⌘W/⌘V/⌘1-9 |
 | Hotkey | `app/src/hotkey.rs` | optional Carbon chord (disabled by default) |
 | Installer | `app/scripts/bundle.sh` | build, sign, bundle, optional `/Applications` install |
 | Static gate | `scripts/verify.py` | docs links, shell syntax, plist syntax |

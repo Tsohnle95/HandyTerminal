@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use alacritty_terminal::event::{Event, EventListener};
 use alacritty_terminal::grid::Dimensions;
+use alacritty_terminal::index::{Column, Line, Point};
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::{Config as TermConfig, Term};
 use alacritty_terminal::vte::ansi::{Color, NamedColor, Processor};
@@ -441,6 +442,127 @@ pub fn resize(cols: u16, rows: u16) {
         });
     }
     request_redraw();
+}
+
+/// Whether the active tab's application asked for mouse reporting.
+pub fn mouse_reporting() -> bool {
+    use alacritty_terminal::term::TermMode;
+    active_session()
+        .and_then(|session| {
+            session
+                .terminal
+                .lock()
+                .ok()
+                .map(|t| t.term.mode().intersects(TermMode::MOUSE_MODE))
+        })
+        .unwrap_or(false)
+}
+
+pub fn sgr_mouse() -> bool {
+    use alacritty_terminal::term::TermMode;
+    active_session()
+        .and_then(|session| {
+            session
+                .terminal
+                .lock()
+                .ok()
+                .map(|t| t.term.mode().contains(TermMode::SGR_MOUSE))
+        })
+        .unwrap_or(false)
+}
+
+pub fn mouse_motion() -> bool {
+    use alacritty_terminal::term::TermMode;
+    active_session()
+        .and_then(|session| {
+            session
+                .terminal
+                .lock()
+                .ok()
+                .map(|t| t.term.mode().contains(TermMode::MOUSE_MOTION))
+        })
+        .unwrap_or(false)
+}
+
+/// Text in the viewport rectangle (top-left to bottom-right, 0-based rows).
+pub fn selection_text(start: (usize, usize), end: (usize, usize)) -> String {
+    let Some(session) = active_session() else {
+        return String::new();
+    };
+    let Ok(terminal) = session.terminal.lock() else {
+        return String::new();
+    };
+    let offset = terminal.term.renderable_content().display_offset as i32;
+    let columns = terminal.term.columns();
+    if columns == 0 {
+        return String::new();
+    }
+    let mut out = String::new();
+    for row in start.0..=end.0 {
+        let line = row as i32 - offset;
+        let (c0, c1) = if row == start.0 && row == end.0 {
+            (start.1, end.1)
+        } else if row == start.0 {
+            (start.1, columns - 1)
+        } else if row == end.0 {
+            (0, end.1)
+        } else {
+            (0, columns - 1)
+        };
+        let mut line_text = String::new();
+        for col in c0.min(columns - 1)..=c1.min(columns - 1) {
+            let cell = &terminal.term.grid()[Point::new(Line(line), Column(col))];
+            if cell
+                .flags
+                .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+            {
+                continue;
+            }
+            line_text.push(cell.c);
+        }
+        while line_text.ends_with(' ') {
+            line_text.pop();
+        }
+        out.push_str(&line_text);
+        out.push('\n');
+    }
+    out.pop();
+    out
+}
+
+fn is_word_char(ch: char) -> bool {
+    ch.is_alphanumeric() || "._-/:~@".contains(ch)
+}
+
+/// Word boundaries around a cell (double-click selection).
+pub fn word_range(row: usize, col: usize) -> Option<((usize, usize), (usize, usize))> {
+    let session = active_session()?;
+    let terminal = session.terminal.lock().ok()?;
+    let offset = terminal.term.renderable_content().display_offset as i32;
+    let columns = terminal.term.columns();
+    if columns == 0 {
+        return None;
+    }
+    let line = row as i32 - offset;
+    let ch_at = |column: usize| -> char {
+        if column >= columns {
+            ' '
+        } else {
+            terminal.term.grid()[Point::new(Line(line), Column(column))].c
+        }
+    };
+    let mut start = col.min(columns - 1);
+    if !is_word_char(ch_at(start)) {
+        return Some(((row, start), (row, start)));
+    }
+    let mut end = start;
+    while start > 0 && is_word_char(ch_at(start - 1)) {
+        start -= 1;
+    }
+    while end + 1 < columns && is_word_char(ch_at(end + 1)) {
+        end += 1;
+    }
+    Some(((row, start), (row, end)))
 }
 
 /// Whether the active tab has bracketed paste enabled (shells/TUIs set this).
