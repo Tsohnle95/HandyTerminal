@@ -5,14 +5,16 @@ use std::cell::{Cell, RefCell};
 
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
+use objc2::runtime::Sel;
 use objc2::{define_class, msg_send, AllocAnyThread, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
     NSAttributedStringNSStringDrawing, NSBezierPath, NSColor, NSEvent, NSEventModifierFlags,
     NSFont, NSFontAttributeName, NSForegroundColorAttributeName, NSPasteboard,
-    NSPasteboardTypeString, NSStringDrawing, NSView,
+    NSPasteboardTypeString, NSStringDrawing, NSTextInputClient, NSView,
 };
 use objc2_foundation::{
-    NSDictionary, NSMutableAttributedString, NSPoint, NSRange, NSRect, NSSize, NSString,
+    NSArray, NSAttributedString, NSAttributedStringKey, NSDictionary, NSMutableAttributedString,
+    NSNotFound, NSPoint, NSRange, NSRangePointer, NSRect, NSSize, NSString, NSUInteger,
 };
 
 const FONT_SIZE: f64 = 13.0;
@@ -50,7 +52,131 @@ define_class!(
 
         #[unsafe(method(keyDown:))]
         fn key_down(&self, event: &NSEvent) {
+            // An active composition owns the keyboard until it commits/cancels.
+            if self.hasMarkedText() {
+                self.interpretKeyEvents(&NSArray::from_slice(&[event]));
+                return;
+            }
+            // Plain printable input goes through the input method only when an
+            // IME is actually selected: with a plain keyboard layout the
+            // terminal encoder must stay in charge (the input context is not
+            // reliable for a non-activating panel).
+            if is_plain_text(event) && input_source_is_ime() {
+                self.interpretKeyEvents(&NSArray::from_slice(&[event]));
+                return;
+            }
             handle_key(self, event);
+        }
+
+        #[unsafe(method(insertText:replacementRange:))]
+        unsafe fn insert_text(&self, string: &AnyObject, _replacement_range: NSRange) {
+            let Some(string) = string.downcast_ref::<NSString>() else {
+                return;
+            };
+            let text = string.to_string();
+            if text.is_empty() {
+                return;
+            }
+            MARKED.with(|slot| *slot.borrow_mut() = None);
+            SELECTION.with(|slot| *slot.borrow_mut() = None);
+            crate::term::scroll_to_bottom();
+            crate::term::write(text.as_bytes());
+            request_redraw();
+        }
+
+        #[unsafe(method(doCommandBySelector:))]
+        unsafe fn do_command_by_selector(&self, _selector: Sel) {}
+
+        #[unsafe(method(setMarkedText:selectedRange:replacementRange:))]
+        unsafe fn set_marked_text(
+            &self,
+            string: &AnyObject,
+            selected_range: NSRange,
+            _replacement_range: NSRange,
+        ) {
+            let text = string.downcast_ref::<NSString>()
+                .map(|s| s.to_string())
+                .unwrap_or_default();
+            MARKED.with(|slot| {
+                *slot.borrow_mut() = if text.is_empty() {
+                    None
+                } else {
+                    Some((text, selected_range))
+                };
+            });
+            request_redraw();
+        }
+
+        #[unsafe(method(unmarkText))]
+        fn unmark_text(&self) {
+            MARKED.with(|slot| *slot.borrow_mut() = None);
+            request_redraw();
+        }
+
+        #[unsafe(method(selectedRange))]
+        fn selected_range(&self) -> NSRange {
+            MARKED.with(|slot| {
+                slot.borrow()
+                    .as_ref()
+                    .map(|(_, range)| *range)
+                    .unwrap_or(NSRange::new(NSNotFound as usize, 0))
+            })
+        }
+
+        #[unsafe(method(markedRange))]
+        fn marked_range(&self) -> NSRange {
+            MARKED.with(|slot| {
+                slot.borrow()
+                    .as_ref()
+                    .map(|(text, _)| NSRange::new(0, text.chars().count()))
+                    .unwrap_or(NSRange::new(NSNotFound as usize, 0))
+            })
+        }
+
+        #[unsafe(method(hasMarkedText))]
+        fn has_marked_text(&self) -> bool {
+            MARKED.with(|slot| slot.borrow().is_some())
+        }
+
+        #[unsafe(method(attributedSubstringForProposedRange:actualRange:))]
+        unsafe fn attributed_substring(
+            &self,
+            _range: NSRange,
+            actual_range: NSRangePointer,
+        ) -> *mut NSAttributedString {
+            if !actual_range.is_null() {
+                unsafe { *actual_range = NSRange::new(NSNotFound as usize, 0) };
+            }
+            std::ptr::null_mut()
+        }
+
+        #[unsafe(method(validAttributesForMarkedText))]
+        fn valid_attributes(&self) -> *mut NSArray<NSAttributedStringKey> {
+            Retained::autorelease_ptr(NSArray::array())
+        }
+
+        #[unsafe(method(firstRectForCharacterRange:actualRange:))]
+        unsafe fn first_rect(
+            &self,
+            _range: NSRange,
+            actual_range: NSRangePointer,
+        ) -> NSRect {
+            if !actual_range.is_null() {
+                unsafe { *actual_range = NSRange::new(NSNotFound as usize, 0) };
+            }
+            let rect = cursor_rect(self).unwrap_or(NSRect::new(
+                NSPoint::new(0.0, 0.0),
+                NSSize::new(0.0, 0.0),
+            ));
+            match self.window() {
+                Some(window) => window.convertRectToScreen(rect),
+                None => rect,
+            }
+        }
+
+        #[unsafe(method(characterIndexForPoint:))]
+        fn character_index(&self, _point: NSPoint) -> NSUInteger {
+            0
         }
 
         #[unsafe(method(scrollWheel:))]
@@ -104,6 +230,8 @@ thread_local! {
     static VIEW: RefCell<Option<Retained<HTermView>>> = const { RefCell::new(None) };
     static SELECTION: RefCell<Option<Selection>> = const { RefCell::new(None) };
     static DRAGGING: Cell<bool> = const { Cell::new(false) };
+    /// Input-method preedit (marked text) and its selected range.
+    static MARKED: RefCell<Option<(String, NSRange)>> = const { RefCell::new(None) };
     static METRICS: RefCell<Option<Metrics>> = const { RefCell::new(None) };
     /// Menu-bar strip reserved at the top of the panel; content starts below.
     static CONTENT_TOP: Cell<f64> = const { Cell::new(0.0) };
@@ -190,6 +318,75 @@ pub fn request_redraw() {
             view.setNeedsDisplay(true);
         }
     });
+}
+
+type CFTypeRef = *const std::ffi::c_void;
+
+#[link(name = "Carbon", kind = "framework")]
+extern "C" {
+    fn TISCopyCurrentKeyboardInputSource() -> CFTypeRef;
+    fn TISGetInputSourceProperty(source: CFTypeRef, key: CFTypeRef) -> CFTypeRef;
+    static kTISPropertyInputSourceIsASCIICapable: CFTypeRef;
+}
+
+#[link(name = "CoreFoundation", kind = "framework")]
+extern "C" {
+    fn CFRelease(value: CFTypeRef);
+    fn CFBooleanGetValue(value: CFTypeRef) -> u8;
+}
+
+/// True when the current keyboard input source can compose (an IME, not a
+/// plain layout). IME preedit can only start through `interpretKeyEvents`.
+fn input_source_is_ime() -> bool {
+    unsafe {
+        let source = TISCopyCurrentKeyboardInputSource();
+        if source.is_null() {
+            return false;
+        }
+        let property = TISGetInputSourceProperty(source, kTISPropertyInputSourceIsASCIICapable);
+        let is_ascii = property.is_null() || CFBooleanGetValue(property) != 0;
+        CFRelease(source);
+        !is_ascii
+    }
+}
+
+fn is_plain_text(event: &NSEvent) -> bool {
+    let modifiers = event.modifierFlags();
+    if modifiers.intersects(
+        NSEventModifierFlags::Command
+            | NSEventModifierFlags::Control
+            | NSEventModifierFlags::Option,
+    ) {
+        return false;
+    }
+    let Some(characters) = event.characters() else {
+        return false;
+    };
+    let text = characters.to_string();
+    !text.is_empty()
+        && text
+            .chars()
+            .all(|ch| !ch.is_control() && !(0xF700..=0xF8FF).contains(&(ch as u32)))
+}
+
+fn cursor_rect(view: &HTermView) -> Option<NSRect> {
+    let metrics = metrics()?;
+    let bounds = view.bounds();
+    let (_, rows) = grid_dims(
+        bounds.size.width,
+        bounds.size.height,
+        content_top(),
+        &metrics,
+    );
+    let snapshot = crate::term::snapshot(rows as usize);
+    let (row, col) = snapshot.cursor?;
+    Some(NSRect::new(
+        NSPoint::new(
+            col as f64 * metrics.cell_w,
+            content_top() + TAB_BAR_H + row as f64 * metrics.cell_h,
+        ),
+        NSSize::new(metrics.cell_w, metrics.cell_h),
+    ))
 }
 
 fn metrics() -> Option<Metrics> {
@@ -326,8 +523,29 @@ fn draw(view: &HTermView) {
         );
         rgb_color((0xe6, 0xe6, 0xe6), 0.35).setFill();
         NSBezierPath::fillRect(rect);
+
+        // Input-method preedit is drawn at the cursor; the shell does not know
+        // about it until the IME commits.
+        if let Some((text, _)) = MARKED.with(|slot| slot.borrow().clone()) {
+            if !text.is_empty() {
+                let width = text.chars().count() as f64 * metrics.cell_w;
+                rgb_color((0x8a, 0xb4, 0xf8), 0.9).setFill();
+                NSBezierPath::fillRect(NSRect::new(
+                    NSPoint::new(rect.origin.x, rect.origin.y + metrics.cell_h - 1.0),
+                    NSSize::new(width, 1.0),
+                ));
+                draw_text(
+                    &text,
+                    rect.origin,
+                    &metrics.font,
+                    &rgb_color((0xe6, 0xe6, 0xe6), 1.0),
+                );
+            }
+        }
     }
 }
+
+unsafe impl NSTextInputClient for HTermView {}
 
 fn draw_tab_bar(metrics: &Metrics, top: f64) {
     let count = crate::term::tab_count();

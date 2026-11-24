@@ -42,7 +42,7 @@ does not compile or run the app.
 | Panel/window | `app/src/panel.rs` | borderless `NSPanel`, geometry, mask reveal, non-activating focus, menu-bar strip |
 | Gesture | `app/src/gesture.rs` | consuming CGEventTap: hold `` ` ``/`~` + scroll, replay, momentum |
 | Terminal/sessions | `app/src/term.rs` | PTY spawn (interactive login shell), `alacritty_terminal` grid, cwd, tab registry, close/retire |
-| View/input | `app/src/view.rs` | tab strip + grid drawing (CoreText), key encoding, selection/⌘C/⌘A, mouse reporting, ⌘T/⌘W/⌘V/⌘1-9 |
+| View/input | `app/src/view.rs` | tab strip + grid drawing (CoreText), key encoding, IME (`NSTextInputClient`), selection/⌘C/⌘A, mouse reporting, ⌘T/⌘W/⌘V/⌘1-9 |
 | Hotkey | `app/src/hotkey.rs` | optional Carbon chord (disabled by default) |
 | Installer | `app/scripts/bundle.sh` | build, sign, bundle, optional `/Applications` install |
 | Static gate | `scripts/verify.py` | docs links, shell syntax, plist syntax |
@@ -84,6 +84,12 @@ does not compile or run the app.
 - **Tabs are independent sessions.** Closing/retiring one sends `SIGHUP` to its
   shell group and only that session; the active index moves to a live tab. The
   last tab closing hides the panel; the next show spawns a shell.
+- **IME only when the input source composes.** Plain printable keys use the
+  terminal encoder unless the current input source is an IME
+  (`TISCopyCurrentKeyboardInputSource` + `IsASCIICapable`), in which case they go
+  through `interpretKeyEvents`; a composition owns the keyboard until it commits.
+  Routing every key through the input context is not acceptable: the panel is
+  non-activating and ordinary typing must stay native-terminal predictable.
 - **Never let the app nap.** The panel never activates the app, so macOS can App
   Nap/throttle it; a `NSProcessInfo` user-initiated activity is held for the app
   lifetime. Removing it makes the terminal appear frozen while the shell

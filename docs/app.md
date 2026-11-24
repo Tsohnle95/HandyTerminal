@@ -64,6 +64,20 @@ synthetic replay events are tagged so the tap ignores them. The tap needs
 Accessibility and Input Monitoring; without them the app still runs and retries
 every 2 s.
 
+## Input methods (IME)
+
+The view implements `NSTextInputClient`, so composed input works: when the
+current keyboard input source is an IME (not an ASCII-capable layout), plain
+printable keys go through `interpretKeyEvents` and the IME can start a
+composition. Marked text is stored and drawn at the terminal cursor with an
+underline; the committed text is written to the PTY in `insertText`, and the
+shell never sees the preedit. While a composition is active the IME owns the
+keyboard (Enter/Tab/arrows are consumed by it, not sent to the shell).
+
+With a plain layout the terminal's own encoder stays in charge — the input
+context is not relied on for ordinary typing, which keeps arrow/ctrl/option
+sequences and Cmd shortcuts predictable.
+
 ## Selection, copy, mouse
 
 Dragging in the grid selects text (anchored at the press, updated on drag); the
@@ -179,8 +193,8 @@ shell.
 
 ## Known limits
 
-No Esc-to-hide or hide-on-blur yet, no IME, no search, no images, and no user
-config file; the renderer is CoreText rather than Metal. The tab strip is always
+No Esc-to-hide or hide-on-blur yet, no search, no images, and no user config
+file; the renderer is CoreText rather than Metal. The tab strip is always
 reserved (28 px) plus the menu-bar strip. Selection while an application is in
 mouse-reporting mode is not available (Shift-to-override is not implemented).
 
