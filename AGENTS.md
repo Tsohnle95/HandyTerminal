@@ -87,8 +87,9 @@ does not compile or run the app.
 - **Never let the app nap.** The panel never activates the app, so macOS can App
   Nap/throttle it; a `NSProcessInfo` user-initiated activity is held for the app
   lifetime. Removing it makes the terminal appear frozen while the shell
-  continues. `[pty] output after …` and `[draw] repaint after …` log lines
-  distinguish missing output from missing repaints.
+  continues. While the panel is open the grid is refreshed at 1 Hz as a
+  self-healing net, and `[pty] output after … (N bytes, head=…)` / `[draw]
+  repaint after …` log lines distinguish missing output from missing repaints.
 - **Trusted local input.** The configured shell and any `test.conf` command are
   executable code. Treat them as trusted local input; do not log environment
   values or secrets.

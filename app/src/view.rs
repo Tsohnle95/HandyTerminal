@@ -102,6 +102,7 @@ pub fn create(mtm: MainThreadMarker, frame: NSRect) -> (Retained<HTermView>, u16
 
     METRICS.with(|slot| *slot.borrow_mut() = Some(metrics));
     VIEW.with(|slot| *slot.borrow_mut() = Some(view.clone()));
+    start_refresh_timer();
     (view, cols, rows)
 }
 
@@ -119,6 +120,26 @@ pub fn grid_size() -> Option<(u16, u16)> {
             )
         })
     })
+}
+
+/// Keep the visible grid in sync even if a one-off repaint request is lost
+/// (e.g. after the machine wakes): a cheap 1 Hz refresh while the panel is up.
+fn start_refresh_timer() {
+    thread_local! {
+        static STARTED: Cell<bool> = const { Cell::new(false) };
+    }
+    STARTED.with(|flag| {
+        if flag.get() {
+            return;
+        }
+        flag.set(true);
+    });
+    std::thread::spawn(|| loop {
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        if crate::panel::is_shown() {
+            crate::panel::after(0.0, request_redraw);
+        }
+    });
 }
 
 pub fn request_redraw() {

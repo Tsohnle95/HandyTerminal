@@ -203,10 +203,20 @@ fn spawn_session(cols: u16, rows: u16, command: Option<&str>) -> Result<usize, S
                     // "frozen screen" distinguishable from "the shell printed
                     // nothing" in the log.
                     if last_read.elapsed().as_secs_f32() > 1.0 {
+                        let head: String = buffer[..count.min(24)]
+                            .iter()
+                            .map(|byte| match byte {
+                                b'\n' => "\\n".to_string(),
+                                b'\r' => "\\r".to_string(),
+                                0x20..=0x7e => (*byte as char).to_string(),
+                                _ => ".".to_string(),
+                            })
+                            .collect();
                         eprintln!(
-                            "[pty] output after {:.1}s idle ({} bytes)",
+                            "[pty] output after {:.1}s idle ({} bytes, head={:?})",
                             last_read.elapsed().as_secs_f32(),
-                            count
+                            count,
+                            head
                         );
                     }
                     last_read = std::time::Instant::now();

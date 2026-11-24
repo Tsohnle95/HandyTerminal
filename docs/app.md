@@ -130,10 +130,16 @@ still arrives, but the main queue (repaints) can be throttled, which looks like 
 frozen terminal. The app holds a `NSProcessInfo` user-initiated activity for its
 lifetime to prevent that.
 
-The log also records two things that separate "the shell printed nothing" from
-"the screen was not repainting": `[pty] output after …` when a read resumes after
-an idle gap, and `[draw] repaint after …` when the view paints after an idle gap.
-If a future freeze is reported, check those lines before suspecting the shell.
+While the panel is open the visible grid is also refreshed once per second, so a
+lost repaint request (for example around a system wake) can leave the screen
+stale for at most a moment rather than indefinitely.
+
+The log records two things that separate "the shell printed nothing" from "the
+screen was not repainting": `[pty] output after … (N bytes, head=…)` when a read
+resumes after an idle gap (the head identifies the text, e.g. the script's
+`Building …` line), and `[draw] repaint after …` when the view paints after an
+idle gap. If a future freeze is reported, check those lines before suspecting the
+shell.
 
 ## Diagnostics
 
