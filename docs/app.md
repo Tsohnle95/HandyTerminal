@@ -96,6 +96,13 @@ With a plain layout the terminal's own encoder stays in charge — the input
 context is not relied on for ordinary typing, which keeps arrow/ctrl/option
 sequences and Cmd shortcuts predictable.
 
+## Layout padding
+
+The grid is inset horizontally by 14 pt on both sides (`PAD_X` in the view), the
+same inset the tab strip uses, so text never touches the panel edge and the tab
+labels line up with the first column. Column count, mouse hit-testing, selection
+and the IME candidate rect all use the same inset.
+
 ## Selection, copy, mouse
 
 Dragging in the grid selects text (anchored at the press, updated on drag); the

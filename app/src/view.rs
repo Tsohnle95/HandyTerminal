@@ -18,6 +18,9 @@ use objc2_foundation::{
 };
 
 const FONT_SIZE: f64 = 12.0;
+/// Horizontal content padding, like a normal terminal window (the tab strip
+/// uses the same inset so the grid and tabs line up).
+const PAD_X: f64 = 14.0;
 const BG_ALPHA: f64 = 0.55;
 const TAB_BAR_H: f64 = 28.0;
 
@@ -382,7 +385,7 @@ fn cursor_rect(view: &HTermView) -> Option<NSRect> {
     let (row, col) = snapshot.cursor?;
     Some(NSRect::new(
         NSPoint::new(
-            col as f64 * metrics.cell_w,
+            PAD_X + col as f64 * metrics.cell_w,
             content_top() + TAB_BAR_H + row as f64 * metrics.cell_h,
         ),
         NSSize::new(metrics.cell_w, metrics.cell_h),
@@ -400,7 +403,7 @@ fn metrics() -> Option<Metrics> {
 }
 
 fn grid_dims(width: f64, height: f64, top: f64, metrics: &Metrics) -> (u16, u16) {
-    let cols = (width / metrics.cell_w).floor().max(1.0) as u16;
+    let cols = ((width - PAD_X * 2.0) / metrics.cell_w).floor().max(1.0) as u16;
     let rows = ((height - top - TAB_BAR_H) / metrics.cell_h)
         .floor()
         .max(1.0) as u16;
@@ -531,7 +534,7 @@ fn draw(view: &HTermView) {
     for (row, col, rgb) in &snapshot.backgrounds {
         let rect = NSRect::new(
             NSPoint::new(
-                *col as f64 * metrics.cell_w,
+                PAD_X + *col as f64 * metrics.cell_w,
                 top + TAB_BAR_H + *row as f64 * metrics.cell_h,
             ),
             NSSize::new(metrics.cell_w, metrics.cell_h),
@@ -561,7 +564,7 @@ fn draw(view: &HTermView) {
             }
             let rect = NSRect::new(
                 NSPoint::new(
-                    a as f64 * metrics.cell_w,
+                    PAD_X + a as f64 * metrics.cell_w,
                     top + TAB_BAR_H + row as f64 * metrics.cell_h,
                 ),
                 NSSize::new((b - a + 1) as f64 * metrics.cell_w, metrics.cell_h),
@@ -583,7 +586,7 @@ fn draw(view: &HTermView) {
         draw_text(
             &run.text,
             NSPoint::new(
-                run.col as f64 * metrics.cell_w,
+                PAD_X + run.col as f64 * metrics.cell_w,
                 top + TAB_BAR_H + run.row as f64 * metrics.cell_h,
             ),
             &font,
@@ -594,7 +597,7 @@ fn draw(view: &HTermView) {
     if let Some((row, col)) = snapshot.cursor {
         let rect = NSRect::new(
             NSPoint::new(
-                col as f64 * metrics.cell_w,
+                PAD_X + col as f64 * metrics.cell_w,
                 top + TAB_BAR_H + row as f64 * metrics.cell_h,
             ),
             NSSize::new(metrics.cell_w, metrics.cell_h),
@@ -633,7 +636,7 @@ fn draw_tab_bar(metrics: &Metrics, top: f64) {
     let active = crate::term::active_index();
 
     // Plain text only: "1  ~/code" per tab, active bright, others dim.
-    let mut x = 14.0;
+    let mut x = PAD_X;
     for index in 0..count.min(9) {
         let label = tab_label(index);
         let color = if index == active {
@@ -698,7 +701,8 @@ fn draw_text(text: &str, point: NSPoint, font: &NSFont, color: &NSColor) {
 fn cell_at(view: &HTermView, event: &NSEvent) -> Option<(usize, usize)> {
     let point = view.convertPoint_fromView(event.locationInWindow(), None);
     let top = content_top() + TAB_BAR_H;
-    if point.y < top || point.x < 0.0 {
+    let x = point.x - PAD_X;
+    if point.y < top || x < 0.0 {
         return None;
     }
     let metrics = metrics()?;
@@ -709,7 +713,7 @@ fn cell_at(view: &HTermView, event: &NSEvent) -> Option<(usize, usize)> {
         content_top(),
         &metrics,
     );
-    let col = (point.x / metrics.cell_w).floor();
+    let col = (x / metrics.cell_w).floor();
     let row = ((point.y - top) / metrics.cell_h).floor();
     if col < 0.0 || row < 0.0 {
         return None;
