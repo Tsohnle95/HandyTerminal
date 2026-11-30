@@ -66,13 +66,14 @@ running.
 
 ## Font
 
-The terminal uses the system monospaced font (SF Mono) at 13 pt. To change it,
+The terminal uses the system monospaced font (SF Mono) at 12 pt with
+Terminal-style line spacing and Apple Terminal's ANSI palette. To change it,
 create `~/.config/handy-terminal/config` (the app reads it at launch):
 
 ```ini
 # Any installed font family or PostScript name.
 font = Menlo
-font_size = 13
+font_size = 12
 ```
 
 `HT_FONT` and `HT_FONT_SIZE` environment variables override the file, which is

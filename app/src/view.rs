@@ -9,7 +9,7 @@ use objc2::runtime::Sel;
 use objc2::{define_class, msg_send, AllocAnyThread, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
     NSAttributedStringNSStringDrawing, NSBezierPath, NSColor, NSEvent, NSEventModifierFlags,
-    NSFont, NSFontAttributeName, NSForegroundColorAttributeName, NSPasteboard,
+    NSFont, NSFontAttributeName, NSForegroundColorAttributeName, NSGraphicsContext, NSPasteboard,
     NSPasteboardTypeString, NSStringDrawing, NSTextInputClient, NSView,
 };
 use objc2_foundation::{
@@ -17,7 +17,7 @@ use objc2_foundation::{
     NSNotFound, NSPoint, NSRange, NSRangePointer, NSRect, NSSize, NSString, NSUInteger,
 };
 
-const FONT_SIZE: f64 = 13.0;
+const FONT_SIZE: f64 = 12.0;
 const BG_ALPHA: f64 = 0.55;
 const TAB_BAR_H: f64 = 28.0;
 
@@ -485,7 +485,9 @@ fn measure() -> Metrics {
     let attrs = NSDictionary::from_slices(&[font_key], &[as_any(&*font)]);
     let size = unsafe { probe.sizeWithAttributes(Some(&attrs)) };
 
-    let line_height = font.ascender() - font.descender() + font.leading();
+    // Terminal-style line spacing: a little air between rows keeps dense
+    // output (git status, logs) readable instead of cramped.
+    let line_height = (font.ascender() - font.descender() + font.leading()) * 1.15;
     Metrics {
         font,
         cell_w: size.width.max(1.0),
@@ -508,6 +510,15 @@ fn draw(view: &HTermView) {
 
     NSColor::colorWithSRGBRed_green_blue_alpha(0.04, 0.05, 0.07, BG_ALPHA).setFill();
     NSBezierPath::fillRect(bounds);
+
+    // Keep glyph weight from blooming: smooth/antialias text explicitly, the
+    // way a normal terminal does on a dark translucent background.
+    if let Some(context) = NSGraphicsContext::currentContext() {
+        let cg = context.CGContext();
+        objc2_core_graphics::CGContext::set_should_smooth_fonts(Some(&cg), true);
+        objc2_core_graphics::CGContext::set_allows_font_smoothing(Some(&cg), true);
+        objc2_core_graphics::CGContext::set_should_antialias(Some(&cg), true);
+    }
 
     let top = content_top();
     draw_tab_bar(&metrics, top);

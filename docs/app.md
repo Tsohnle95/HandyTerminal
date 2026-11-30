@@ -66,7 +66,9 @@ every 2 s.
 
 ## Fonts and configuration
 
-Text is drawn with CoreText from the system monospaced font (SF Mono) at 13 pt;
+Text is drawn with CoreText from the system monospaced font (SF Mono) at 12 pt
+with 15% extra leading (Terminal-style), and the ANSI palette follows Apple
+Terminal's default (muted), which keeps red/colored output from looking bold;
 cell width comes from the font's `M` advance and cell height from its
 ascender/descender/leading, so any monospaced face keeps the grid aligned. The
 face and size can be set in `~/.config/handy-terminal/config`:
