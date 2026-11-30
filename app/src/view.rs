@@ -407,10 +407,78 @@ fn grid_dims(width: f64, height: f64, top: f64, metrics: &Metrics) -> (u16, u16)
     (cols, rows)
 }
 
+fn config_value(key: &str) -> Option<String> {
+    use std::collections::HashMap;
+    use std::sync::OnceLock;
+    static CONFIG: OnceLock<HashMap<String, String>> = OnceLock::new();
+    CONFIG
+        .get_or_init(|| {
+            let Some(home) = std::env::var_os("HOME") else {
+                return HashMap::new();
+            };
+            let path = std::path::PathBuf::from(home).join(".config/handy-terminal/config");
+            let Ok(contents) = std::fs::read_to_string(path) else {
+                return HashMap::new();
+            };
+            contents
+                .lines()
+                .filter_map(|line| {
+                    let line = line.trim();
+                    if line.is_empty() || line.starts_with('#') {
+                        return None;
+                    }
+                    let (key, value) = line.split_once('=')?;
+                    Some((
+                        key.trim().to_ascii_lowercase(),
+                        value.trim().trim_matches('"').to_string(),
+                    ))
+                })
+                .collect()
+        })
+        .get(key)
+        .cloned()
+}
+
+/// Font size: `HT_FONT_SIZE`, then `font_size` in the config file.
+fn configured_font_size() -> f64 {
+    let value = std::env::var("HT_FONT_SIZE")
+        .ok()
+        .or_else(|| config_value("font_size"));
+    value
+        .and_then(|value| value.parse().ok())
+        .filter(|size: &f64| *size >= 6.0 && *size <= 72.0)
+        .unwrap_or(FONT_SIZE)
+}
+
+/// The system monospaced font (SF Mono) is the native terminal face; `HT_FONT`
+/// can point at any installed PostScript name (e.g. `Menlo`, `SFMono-Regular`,
+/// `JetBrainsMono-Regular`).
+fn configured_font(size: f64, bold: bool) -> Retained<NSFont> {
+    if let Some(name) = std::env::var("HT_FONT")
+        .ok()
+        .filter(|name| !name.is_empty())
+        .or_else(|| config_value("font"))
+    {
+        {
+            let candidates = if bold {
+                vec![format!("{name}-Bold"), format!("{name} Bold")]
+            } else {
+                vec![name.clone(), format!("{name}-Regular")]
+            };
+            for candidate in candidates {
+                if let Some(font) = NSFont::fontWithName_size(&NSString::from_str(&candidate), size)
+                {
+                    return font;
+                }
+            }
+        }
+    }
+    NSFont::monospacedSystemFontOfSize_weight(size, if bold { 0.4 } else { 0.0 })
+}
+
 fn measure() -> Metrics {
-    let font = NSFont::fontWithName_size(&NSString::from_str("Menlo"), FONT_SIZE)
-        .or_else(|| Some(NSFont::monospacedSystemFontOfSize_weight(FONT_SIZE, 0.0)))
-        .expect("no monospace font available");
+    let size = configured_font_size();
+    let font = configured_font(size, false);
 
     let probe = NSString::from_str("M");
     let font_key = unsafe { NSFontAttributeName };
@@ -497,8 +565,7 @@ fn draw(view: &HTermView) {
     for run in &snapshot.runs {
         let color = rgb_color(run.fg, 1.0);
         let font = if run.bold {
-            NSFont::fontWithName_size(&NSString::from_str("Menlo-Bold"), FONT_SIZE)
-                .unwrap_or_else(|| metrics.font.clone())
+            configured_font(configured_font_size(), true)
         } else {
             metrics.font.clone()
         };

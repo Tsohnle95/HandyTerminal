@@ -64,6 +64,22 @@ synthetic replay events are tagged so the tap ignores them. The tap needs
 Accessibility and Input Monitoring; without them the app still runs and retries
 every 2 s.
 
+## Fonts and configuration
+
+Text is drawn with CoreText from the system monospaced font (SF Mono) at 13 pt;
+cell width comes from the font's `M` advance and cell height from its
+ascender/descender/leading, so any monospaced face keeps the grid aligned. The
+face and size can be set in `~/.config/handy-terminal/config`:
+
+```ini
+font = Menlo
+font_size = 13
+```
+
+The file is a simple `key = value` list (`#` comments); unknown keys are ignored.
+`HT_FONT` / `HT_FONT_SIZE` environment variables take precedence. Values are
+read once at launch, so restart the app after editing.
+
 ## Input methods (IME)
 
 The view implements `NSTextInputClient`, so composed input works: when the

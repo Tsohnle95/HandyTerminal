@@ -62,6 +62,20 @@ running.
 | ⌘A | select all visible text |
 | scroll over the panel | scroll through scrollback (typing returns to the live prompt) |
 
+## Font
+
+The terminal uses the system monospaced font (SF Mono) at 13 pt. To change it,
+create `~/.config/handy-terminal/config` (the app reads it at launch):
+
+```ini
+# Any installed font family or PostScript name.
+font = Menlo
+font_size = 13
+```
+
+`HT_FONT` and `HT_FONT_SIZE` environment variables override the file, which is
+handy for trying faces without editing the config.
+
 ## Project layout
 
 | Path | Purpose |
