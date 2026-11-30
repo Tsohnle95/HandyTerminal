@@ -29,6 +29,8 @@ its own PTY, terminal grid, and CoreText renderer.
   `HandyTerminal` so the global scroll gesture can be captured. The app prompts
   for both on first launch and retries until granted.
 
+Build instructions: [BUILD.md](BUILD.md).
+
 ## Build and install
 
 ```sh

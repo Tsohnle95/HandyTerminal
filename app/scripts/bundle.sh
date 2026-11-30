@@ -62,6 +62,10 @@ fi
 echo "$APP"
 
 if [ "${1:-}" = "--install" ]; then
+  # The app is a background agent with no Dock icon; kill only the installed
+  # copy so the replacement can start (a second instance exits by design).
+  pkill -f "/Applications/HandyTerminal.app/Contents/MacOS/handy-terminal" 2>/dev/null || true
+  sleep 0.4
   rm -rf /Applications/HandyTerminal.app
   cp -R "$APP" /Applications/HandyTerminal.app
   # Keep the same identity as the build; ad-hoc here would silently invalidate
