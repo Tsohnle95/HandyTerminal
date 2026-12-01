@@ -332,10 +332,21 @@ impl Panel {
         }
         self.window.setIgnoresMouseEvents(false);
         self.shown = true;
+        // The mask lives in the container layer, whose height is the window
+        // height. Re-anchor it for the screen we are opening on: a stale
+        // position from the install-time screen leaves the bottom rows masked
+        // out when this panel is shorter.
+        CATransaction::begin();
+        CATransaction::setDisableActions(true);
+        self.mask.setPosition(objc2_core_foundation::CGPoint::new(
+            shown.size.width / 2.0,
+            shown.size.height,
+        ));
         self.mask.setBounds(objc2_core_foundation::CGRect::new(
             objc2_core_foundation::CGPoint::new(0.0, 0.0),
             objc2_core_foundation::CGSize::new(shown.size.width, 0.0),
         ));
+        CATransaction::commit();
         animate_mask(&self.mask, 0.0, shown.size.height, self.duration);
     }
 

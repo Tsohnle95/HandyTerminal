@@ -75,9 +75,11 @@ does not compile or run the app.
   not reintroduce `NSApp.activate()` here; it would steal the menu bar and make
   focus restoration fragile.
 - **The reveal is a top-anchored mask** animated with an explicit
-  `CABasicAnimation` (linear, 260 ms), refreshed for the current screen/size on
-  every show. The mask's model height is full before the animation, so a skipped
-  animation shows the panel instead of hiding it.
+  `CABasicAnimation` (linear, 260 ms). Its **position and width are re-anchored
+  on every show** to the current panel size: a stale install-time height leaves
+  the bottom rows masked out when the panel opens shorter (the grid has them,
+  they are just invisible). The model height is full before the animation, so a
+  skipped animation shows the panel instead of hiding it.
 - **One gesture, reversible.** Hold `` ` ``/`~` and scroll: down shows, up
   hides, and reversing direction works inside the same hold. Only a direction
   change issues a command (24 px accumulated); same-direction repeats and

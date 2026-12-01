@@ -47,8 +47,10 @@ backgrounds, and the cursor, then draws without holding the grid lock.
 The content never moves and the window never resizes during the animation. A
 top-anchored `CALayer` mask (opaque, anchor `(0.5, 1.0)`, positioned at the top
 edge) grows `bounds.size.height` from 0 to the panel height with an explicit
-`CABasicAnimation`, linear, 260 ms. The mask geometry is refreshed on every show,
-so moving to another display or a different panel height cannot clip content. The
+`CABasicAnimation`, linear, 260 ms. The mask geometry (position and width) is
+re-anchored on every show: a stale install-time height otherwise masked off the
+bottom rows when the panel opened on a shorter screen (the grid had them; they
+were simply invisible). The
 model height is set to full before the animation, so a skipped animation shows
 the panel rather than leaving it invisible.
 
