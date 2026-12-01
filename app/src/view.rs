@@ -928,6 +928,11 @@ fn handle_key(view: &HTermView, event: &NSEvent) {
                 select_all(view);
                 return;
             }
+            if text == "r" {
+                // Recover from a wedged shell without quitting the app.
+                crate::term::restart_tab(crate::term::active_index());
+                return;
+            }
             if let Some(digit) = text.chars().next().and_then(|ch| ch.to_digit(10)) {
                 if (1..=9).contains(&digit) {
                     if crate::term::select(digit as usize - 1) {

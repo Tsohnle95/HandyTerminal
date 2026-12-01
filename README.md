@@ -62,6 +62,7 @@ running.
 | drag in the grid | select text; ⌘C copies it |
 | double-click | select a word |
 | ⌘A | select all visible text |
+| ⌘R | restart the active tab's shell (recovery from a wedged shell) |
 | scroll over the panel | scroll through scrollback (typing returns to the live prompt) |
 
 ## Font

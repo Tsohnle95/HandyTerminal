@@ -137,6 +137,17 @@ wrapped in `ESC[200~ … ESC[201~`; otherwise newlines are normalized to carriag
 returns so a multi-line paste submits. Copy (⌘C) is not implemented yet because
 there is no mouse selection.
 
+## Shell recovery
+
+A long-lived interactive shell can wedge across sleep/wake: commands are accepted
+but no longer produce output (job control or shell options lost). The terminal
+therefore treats shells as disposable:
+
+- **⌘R** replaces the active tab's shell in place, keeping the working directory.
+- On **system wake** (`NSWorkspaceDidWakeNotification`) every *idle* shell (one
+  with no child processes) is replaced; tabs running jobs are left alone.
+- Shells are also replaced by ⌘T/⌘W as usual.
+
 ## Sessions and tabs
 
 Each tab is an independent PTY + `Term` + reader thread in a registry with an

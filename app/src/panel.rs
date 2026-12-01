@@ -12,14 +12,14 @@ use std::rc::Rc;
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::ClassType;
-use objc2::{define_class, msg_send, MainThreadMarker, MainThreadOnly};
+use objc2::{define_class, msg_send, sel, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
     NSApplication, NSBackingStoreType, NSColor, NSEvent, NSPanel, NSScreen, NSView,
     NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView,
-    NSWindowCollectionBehavior, NSWindowStyleMask, NSWorkspace,
+    NSWindowCollectionBehavior, NSWindowStyleMask, NSWorkspace, NSWorkspaceDidWakeNotification,
 };
 use objc2_core_graphics::CGColor;
-use objc2_foundation::{NSNumber, NSPoint, NSRect, NSSize, NSString};
+use objc2_foundation::{NSNotification, NSNumber, NSPoint, NSRect, NSSize, NSString};
 use objc2_quartz_core::{
     kCAMediaTimingFunctionLinear, CABasicAnimation, CALayer, CAMediaTiming, CAMediaTimingFunction,
     CATransaction,
@@ -143,6 +143,13 @@ define_class!(
             true
         }
 
+        #[unsafe(method(wakeUp:))]
+        fn wake_up(&self, _notification: &NSNotification) {
+            eprintln!("[panel] system wake");
+            crate::term::restart_idle_after_wake();
+            crate::view::request_redraw();
+        }
+
         /// Allow the panel to park completely above the screen while hidden.
         /// AppKit otherwise forces part of the window back on screen.
         #[unsafe(method(constrainFrameRect:toScreen:))]
@@ -214,6 +221,19 @@ impl Panel {
                     | NSWindowCollectionBehavior::FullScreenAuxiliary
                     | NSWindowCollectionBehavior::IgnoresCycle,
             );
+        }
+
+        // A long-lived shell can wedge across sleep/wake; replace idle shells.
+        {
+            let center = NSWorkspace::sharedWorkspace().notificationCenter();
+            unsafe {
+                center.addObserver_selector_name_object(
+                    as_any(&*window),
+                    sel!(wakeUp:),
+                    Some(NSWorkspaceDidWakeNotification),
+                    None,
+                );
+            }
         }
 
         // Content is a fixed window with a sliding layer inside it: the

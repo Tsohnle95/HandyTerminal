@@ -84,6 +84,11 @@ does not compile or run the app.
   hides, and reversing direction works inside the same hold. Only a direction
   change issues a command (24 px accumulated); same-direction repeats and
   momentum must never toggle the panel.
+- **Shells are disposable and self-healing.** A long-lived zsh can wedge across
+  sleep/wake (commands return instantly with no output; the PTY is healthy and
+  the shell state is opaque). ⌘R restarts the active tab's shell in place and a
+  system-wake observer replaces every idle shell (no child processes), keeping
+  cwd. Do not try to "repair" a wedged shell; replace it.
 - **Tabs are independent sessions.** Closing/retiring one sends `SIGHUP` to its
   shell group and only that session; the active index moves to a live tab. The
   last tab closing hides the panel; the next show spawns a shell.

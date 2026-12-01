@@ -72,21 +72,26 @@ pub fn set_command(command: String) {
 
 /// Start the first tab.
 pub fn start(cols: u16, rows: u16) -> Result<(), String> {
-    spawn_session(cols, rows, None)?;
+    spawn_session(cols, rows, None, None)?;
     Ok(())
 }
 
 /// Open a new tab and make it active. Returns its index.
 pub fn new_tab(cols: u16, rows: u16) -> Result<usize, String> {
-    spawn_session(cols, rows, None)
+    spawn_session(cols, rows, None, None)
 }
 
 /// Test hook: open a tab running `command`.
 pub fn new_tab_cmd(cols: u16, rows: u16, command: &str) -> Result<usize, String> {
-    spawn_session(cols, rows, Some(command))
+    spawn_session(cols, rows, Some(command), None)
 }
 
-fn spawn_session(cols: u16, rows: u16, command: Option<&str>) -> Result<usize, String> {
+fn spawn_session(
+    cols: u16,
+    rows: u16,
+    command: Option<&str>,
+    cwd: Option<&str>,
+) -> Result<usize, String> {
     let pty_system = native_pty_system();
     let pair = pty_system
         .openpty(PtySize {
@@ -122,7 +127,7 @@ fn spawn_session(cols: u16, rows: u16, command: Option<&str>) -> Result<usize, S
             cmd.arg("-i");
         }
     }
-    cmd.cwd(&home);
+    cmd.cwd(cwd.unwrap_or(&home));
     // launchd starts the app with a minimal environment; make sure the shell's
     // own identity is present so login/rc logic behaves like a normal terminal.
     cmd.env("HOME", &home);
@@ -320,7 +325,79 @@ pub fn active_index() -> usize {
     ACTIVE.load(Ordering::Relaxed)
 }
 
-/// Select a tab by index; out-of-range requests are ignored.
+extern "C" {
+    fn proc_listchildpids(pid: i32, buffer: *mut std::ffi::c_void, size: i32) -> i32;
+}
+
+/// A shell with no children is idle (at a prompt); only those are restarted on
+/// wake so running builds/servers are not killed.
+fn shell_is_idle(pid: u32) -> bool {
+    let mut buffer = [0u8; 64 * std::mem::size_of::<i32>()];
+    let written = unsafe {
+        proc_listchildpids(
+            pid as i32,
+            buffer.as_mut_ptr() as *mut _,
+            buffer.len() as i32,
+        )
+    };
+    written <= 0
+}
+
+/// Restart one tab's shell in place, keeping its working directory. This is the
+/// escape hatch for a wedged shell (lost job control, stale options, ...).
+pub fn restart_tab(index: usize) -> bool {
+    let (cwd, cols, rows) = {
+        let Ok(list) = sessions().lock() else {
+            return false;
+        };
+        let Some(session) = list.get(index) else {
+            return false;
+        };
+        let size = session
+            .size
+            .lock()
+            .ok()
+            .map(|size| *size)
+            .unwrap_or((80, 24));
+        (tab_cwd(index), size.0, size.1)
+    };
+    if !close_tab(index) {
+        return false;
+    }
+    eprintln!("[term] restart tab {index} (cwd {:?})", cwd);
+    if let Err(err) = spawn_session(cols, rows, None, cwd.as_deref()) {
+        eprintln!("[term] shell restart failed: {err}");
+        return false;
+    }
+    if let Ok(mut list) = sessions().lock() {
+        if let Some(session) = list.pop() {
+            let position = index.min(list.len());
+            list.insert(position, session);
+            ACTIVE.store(position, Ordering::Relaxed);
+        }
+    }
+    request_redraw();
+    true
+}
+
+/// After a system wake, replace idle shells. A long-lived zsh can lose its
+/// ability to run external commands across a sleep/wake cycle; a fresh shell is
+/// the only reliable cure, and idle shells have nothing to lose.
+pub fn restart_idle_after_wake() {
+    let count = tab_count();
+    let mut restarted = 0;
+    for index in 0..count {
+        let pid = sessions()
+            .lock()
+            .ok()
+            .and_then(|list| list.get(index).and_then(|session| session.pid));
+        if pid.map(shell_is_idle).unwrap_or(false) && restart_tab(index) {
+            restarted += 1;
+        }
+    }
+    eprintln!("[term] wake: restarted {restarted}/{count} idle shells");
+}
+
 /// Close one tab: hang up its shell, drop it from the registry, and keep the
 /// active index pointing at a live tab. Returns false when the index is gone.
 pub fn close_tab(index: usize) -> bool {
@@ -356,6 +433,7 @@ pub fn close_tab(index: usize) -> bool {
     true
 }
 
+/// Select a tab by index; out-of-range requests are ignored.
 pub fn select(index: usize) -> bool {
     let count = tab_count();
     if index >= count {
