@@ -29,13 +29,14 @@ backgrounds, and the cursor, then draws without holding the grid lock.
   panel becomes key while the previous app stays active, so the first keystroke
   lands in the terminal and closing the panel returns keys to the still-active
   app. The app is never activated, so there is no activation to restore.
-- The window is **always flush with the true screen top**. The menu bar's actual
-  on-screen height (read from the layer-24 bar window) becomes a content offset
-  inside the panel (`view::set_content_top`); it is zero when no bar is drawn
-  (fullscreen/borderless game, or an auto-hidden bar that is not showing).
-  `visibleFrame` is not used for this: with auto-hide it reports no reservation
-  while the bar still draws over the top of windows, which put the tab on the
-  menu-bar line.
+- The window is **always flush with the true screen top**. The content offset
+  (`view::set_content_top`) is the larger of `visibleFrame`'s menu-bar
+  reservation and the layer-24 bar window's height. The reservation is a
+  reliable floor: the bar-window probe can miss (auto-hide, timing, display
+  quirks) and previously put the tab strip on the menu-bar line. The inset is
+  re-checked 0.3/0.8/1.5 s after show so a late auto-hide reveal still pushes
+  the content down. It is zero only when there is neither a reservation nor a
+  bar (fullscreen Space).
 - Slide geometry is fixed at open time (42% of the visible height, full width).
   The panel is placed on the screen under the pointer.
 - Hidden means the mask is closed and the window is ordered out after the

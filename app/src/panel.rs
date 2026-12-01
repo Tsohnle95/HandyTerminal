@@ -290,8 +290,30 @@ impl Panel {
 
     fn show(&mut self, mtm: MainThreadMarker) {
         let (shown, _, reserved) = geometry(mtm);
+        let screen = screen_under_pointer(mtm);
+        let visible = screen.visibleFrame();
+        let full = screen.frame();
+        let reserved_floor =
+            (full.origin.y + full.size.height - (visible.origin.y + visible.size.height)).max(0.0);
         crate::view::set_content_top(reserved);
+        eprintln!("[panel] content inset {reserved:.0}px (reserved floor {reserved_floor:.0})");
         self.shown_rect = shown;
+        // With the menu bar set to auto-hide it can appear a moment *after* the
+        // panel (the pointer lands at the top edge), so the initial measurement
+        // sees no bar. Re-check shortly after the reveal and push the content
+        // down rather than let the tab strip sit under the bar.
+        let screen_frame = screen.frame();
+        for delay in [0.3, 0.8, 1.5] {
+            after(delay, move || {
+                if !is_shown() {
+                    return;
+                }
+                let inset = reserved_floor.max(
+                    visible_menu_bar_height(screen_frame, main_screen_height()).unwrap_or(0.0),
+                );
+                crate::view::set_content_top(inset);
+            });
+        }
         if self.shown {
             return;
         }
@@ -424,11 +446,13 @@ fn geometry(mtm: MainThreadMarker) -> (NSRect, NSRect, f64) {
     let main_height = NSScreen::mainScreen(mtm)
         .map(|main| main.frame().size.height)
         .unwrap_or(0.0);
-    // With a game covering the bar there is nothing to clear, so start at the
-    // very top; otherwise keep the menu-bar strip inside the panel.
-    // Clear the bar only when it is actually drawn on this screen; over a
-    // fullscreen game there is no bar and the content starts at the very top.
-    let content_top = visible_menu_bar_height(full, main_height).unwrap_or(0.0);
+    // `visibleFrame`'s reservation is the reliable floor for a normal menu bar;
+    // the bar-window probe also covers auto-hide (which reports no reservation
+    // until the bar slides in). Taking both means a probe miss can never put the
+    // tab strip under the bar, while a fullscreen Space (no reservation, no bar)
+    // still starts at the very top.
+    let reserved = (full_top - (visible.origin.y + visible.size.height)).max(0.0);
+    let content_top = reserved.max(visible_menu_bar_height(full, main_height).unwrap_or(0.0));
 
     // The window is always flush with the true screen top. The menu-bar strip
     // is reserved *inside* the panel instead: when a bar is present it covers

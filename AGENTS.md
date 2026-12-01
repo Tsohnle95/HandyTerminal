@@ -63,11 +63,12 @@ does not compile or run the app.
   runs; the tap is retried every 2 s until granted. It fails closed (no tap, no
   gesture) rather than swallowing input.
 - **The window is always flush with the true screen top.** The menu-bar strip is
-  a content offset (`view::set_content_top`) equal to the menu bar's actual
-  on-screen height, read from the layer-24 bar window; zero when the bar is not
-  drawn (fullscreen game, hidden auto-hide bar). `visibleFrame`'s reservation is
-  not enough: with auto-hide it reports zero while the bar still draws over
-  windows. Never move the window per frame.
+  a content offset (`view::set_content_top`) = `max(visibleFrame reservation,
+  layer-24 bar height)`; the reservation is the reliable floor (the bar-window
+  probe can miss), so a probe failure can never put the tab strip under the
+  bar. It is re-checked at 0.3/0.8/1.5 s after show for an auto-hide bar that
+  slides in late. Zero only in a fullscreen Space with no reservation and no
+  bar. Never move the window per frame.
 - **Focus without activation.** The panel is an `NSPanel` with
   `.nonactivatingPanel`: it becomes key while the previous app stays active, so
   keystrokes go to the terminal immediately and nothing is restored on close. Do
