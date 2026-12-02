@@ -85,6 +85,17 @@ The file is a simple `key = value` list (`#` comments); unknown keys are ignored
 `HT_FONT` / `HT_FONT_SIZE` environment variables take precedence. Values are
 read once at launch, so restart the app after editing.
 
+## Terminal protocol responses
+
+`alacritty_terminal` hands query responses back through its `EventListener`; the
+app answers them (`PtyWrite`, `TextAreaSizeRequest`, `ColorRequest`) by writing
+to the same PTY writer. Device attributes (DA1/DA2), cursor-position reports
+(DSR `ESC[6n`) and colour queries therefore get real replies — dropping them
+would leave querying programs waiting for a terminal that never answers.
+
+SGR text attributes are rendered: bold, italic (via `NSFontManager`), underline,
+strikethrough, dim, inverse, hidden and the 256/true colour palettes.
+
 ## Input methods (IME)
 
 The view implements `NSTextInputClient`, so composed input works: when the

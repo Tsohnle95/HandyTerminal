@@ -63,6 +63,9 @@ running.
 | double-click | select a word |
 | ⌘A | select all visible text |
 | ⌘R | restart the active tab's shell (recovery from a wedged shell) |
+
+A menu-bar item (terminal icon) offers Show / Hide Panel, New Tab, Restart Shell
+and Quit, so the background app never needs a terminal of its own to control it.
 | scroll over the panel | scroll through scrollback (typing returns to the live prompt) |
 
 ## Font

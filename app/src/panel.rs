@@ -14,7 +14,8 @@ use objc2::runtime::AnyObject;
 use objc2::ClassType;
 use objc2::{define_class, msg_send, sel, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
-    NSApplication, NSBackingStoreType, NSColor, NSEvent, NSPanel, NSScreen, NSView,
+    NSApplication, NSBackingStoreType, NSColor, NSEvent, NSImage, NSMenu, NSMenuItem, NSPanel,
+    NSScreen, NSStatusBar, NSStatusItem, NSVariableStatusItemLength, NSView,
     NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView,
     NSWindowCollectionBehavior, NSWindowStyleMask, NSWorkspace, NSWorkspaceDidWakeNotification,
 };
@@ -143,6 +144,33 @@ define_class!(
             true
         }
 
+        #[unsafe(method(togglePanel:))]
+        fn toggle_panel(&self, _sender: &AnyObject) {
+            PANEL.with(|slot| {
+                if let Some(panel) = slot.borrow().as_ref() {
+                    let mut panel = panel.borrow_mut();
+                    if panel.shown {
+                        panel.hide();
+                    } else if let Some(mtm) = MainThreadMarker::new() {
+                        panel.show(mtm);
+                    }
+                }
+            });
+        }
+
+        #[unsafe(method(newTab:))]
+        fn new_tab(&self, _sender: &AnyObject) {
+            if let Some((cols, rows)) = crate::view::grid_size() {
+                let _ = crate::term::new_tab(cols, rows);
+            }
+            request_show();
+        }
+
+        #[unsafe(method(restartShell:))]
+        fn restart_shell(&self, _sender: &AnyObject) {
+            crate::term::restart_tab(crate::term::active_index());
+        }
+
         #[unsafe(method(wakeUp:))]
         fn wake_up(&self, _notification: &NSNotification) {
             eprintln!("[panel] system wake");
@@ -180,6 +208,7 @@ pub fn set_duration(duration: f64) {
 
 thread_local! {
     static PANEL: RefCell<Option<Rc<RefCell<Panel>>>> = const { RefCell::new(None) };
+    static STATUS_ITEM: RefCell<Option<Retained<NSStatusItem>>> = const { RefCell::new(None) };
 }
 
 impl Panel {
@@ -221,6 +250,70 @@ impl Panel {
                     | NSWindowCollectionBehavior::FullScreenAuxiliary
                     | NSWindowCollectionBehavior::IgnoresCycle,
             );
+        }
+
+        // Menu-bar item: the app is a background agent, so this is the only way
+        // to show it, open a tab, recover a shell, or quit without a terminal.
+        {
+            let bar = NSStatusBar::systemStatusBar();
+            let item = bar.statusItemWithLength(NSVariableStatusItemLength);
+            if let Some(button) = item.button(mtm) {
+                if let Some(image) = NSImage::imageWithSystemSymbolName_accessibilityDescription(
+                    &NSString::from_str("terminal"),
+                    None,
+                ) {
+                    image.setTemplate(true);
+                    button.setImage(Some(&image));
+                } else {
+                    button.setTitle(&NSString::from_str("HT"));
+                }
+            }
+            let menu = NSMenu::new(mtm);
+            let show = unsafe {
+                NSMenuItem::initWithTitle_action_keyEquivalent(
+                    NSMenuItem::alloc(mtm),
+                    &NSString::from_str("Show / Hide Panel"),
+                    Some(sel!(togglePanel:)),
+                    &NSString::from_str(""),
+                )
+            };
+            let new_tab = unsafe {
+                NSMenuItem::initWithTitle_action_keyEquivalent(
+                    NSMenuItem::alloc(mtm),
+                    &NSString::from_str("New Tab"),
+                    Some(sel!(newTab:)),
+                    &NSString::from_str("t"),
+                )
+            };
+            let restart = unsafe {
+                NSMenuItem::initWithTitle_action_keyEquivalent(
+                    NSMenuItem::alloc(mtm),
+                    &NSString::from_str("Restart Shell"),
+                    Some(sel!(restartShell:)),
+                    &NSString::from_str("r"),
+                )
+            };
+            let quit = unsafe {
+                NSMenuItem::initWithTitle_action_keyEquivalent(
+                    NSMenuItem::alloc(mtm),
+                    &NSString::from_str("Quit HandyTerminal"),
+                    Some(sel!(terminate:)),
+                    &NSString::from_str("q"),
+                )
+            };
+            for entry in [&show, &new_tab, &restart] {
+                unsafe { entry.setTarget(Some(as_any(&*window))) };
+            }
+            let app = NSApplication::sharedApplication(mtm);
+            unsafe { quit.setTarget(Some(as_any(&*app))) };
+            menu.addItem(&show);
+            menu.addItem(&new_tab);
+            menu.addItem(&restart);
+            menu.addItem(&NSMenuItem::separatorItem(mtm));
+            menu.addItem(&quit);
+            item.setMenu(Some(&menu));
+            STATUS_ITEM.with(|slot| *slot.borrow_mut() = Some(item));
+            eprintln!("[panel] menu-bar item installed");
         }
 
         // A long-lived shell can wedge across sleep/wake; replace idle shells.

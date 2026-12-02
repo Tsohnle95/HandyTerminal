@@ -8,12 +8,12 @@ use std::io::{Read, Write};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use alacritty_terminal::event::{Event, EventListener};
+use alacritty_terminal::event::{Event, EventListener, WindowSize};
 use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::index::{Column, Line, Point};
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::{Config as TermConfig, Term};
-use alacritty_terminal::vte::ansi::{Color, NamedColor, Processor};
+use alacritty_terminal::vte::ansi::{Color, NamedColor, Processor, Rgb};
 use portable_pty::{native_pty_system, CommandBuilder, MasterPty, PtySize};
 
 const DEFAULT_FG: (u8, u8, u8) = (0xc7, 0xc7, 0xc7);
@@ -24,11 +24,58 @@ struct Terminal {
     parser: Processor,
 }
 
-#[derive(Clone, Copy)]
-struct Proxy;
+/// Answers the terminal queries that `alacritty_terminal` produces (device
+/// attributes, cursor position, size and color reports). Dropping these leaves
+/// programs waiting forever for a response a real terminal always sends.
+struct Proxy {
+    writer: Arc<Mutex<Box<dyn Write + Send>>>,
+    size: Arc<Mutex<(u16, u16)>>,
+}
+
+impl Proxy {
+    fn respond(&self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        if let Ok(mut writer) = self.writer.lock() {
+            let _ = writer.write_all(text.as_bytes());
+            let _ = writer.flush();
+        }
+    }
+}
 
 impl EventListener for Proxy {
-    fn send_event(&self, _event: Event) {}
+    fn send_event(&self, event: Event) {
+        match event {
+            Event::PtyWrite(text) => self.respond(&text),
+            Event::TextAreaSizeRequest(formatter) => {
+                let (cols, rows) = *self
+                    .size
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner());
+                self.respond(&formatter(WindowSize {
+                    num_lines: rows,
+                    num_cols: cols,
+                    cell_width: 0,
+                    cell_height: 0,
+                }));
+            }
+            Event::ColorRequest(index, formatter) => {
+                let (r, g, b) = color_for_index(index);
+                self.respond(&formatter(Rgb { r, g, b }));
+            }
+            _ => {}
+        }
+    }
+}
+
+fn color_for_index(index: usize) -> (u8, u8, u8) {
+    match index {
+        256 => DEFAULT_FG,
+        257 => DEFAULT_BG,
+        258 => DEFAULT_FG,
+        _ => palette(index as u8),
+    }
 }
 
 struct Dims {
@@ -53,8 +100,8 @@ struct Session {
     cwd: Mutex<Option<(std::time::Instant, Option<String>)>>,
     terminal: Mutex<Terminal>,
     master: Mutex<Box<dyn MasterPty + Send>>,
-    writer: Mutex<Box<dyn Write + Send>>,
-    size: Mutex<(u16, u16)>,
+    writer: Arc<Mutex<Box<dyn Write + Send>>>,
+    size: Arc<Mutex<(u16, u16)>>,
 }
 
 static SESSIONS: OnceLock<Mutex<Vec<Arc<Session>>>> = OnceLock::new();
@@ -155,10 +202,12 @@ fn spawn_session(
         .master
         .try_clone_reader()
         .map_err(|err| format!("pty reader: {err}"))?;
-    let writer = pair
-        .master
-        .take_writer()
-        .map_err(|err| format!("pty writer: {err}"))?;
+    let writer = Arc::new(Mutex::new(
+        pair.master
+            .take_writer()
+            .map_err(|err| format!("pty writer: {err}"))?,
+    ));
+    let size = Arc::new(Mutex::new((cols, rows)));
 
     let config = TermConfig {
         scrolling_history: 2000,
@@ -170,7 +219,10 @@ fn spawn_session(
             cols: cols as usize,
             rows: rows as usize,
         },
-        Proxy,
+        Proxy {
+            writer: writer.clone(),
+            size: size.clone(),
+        },
     );
 
     let session = Arc::new(Session {
@@ -181,8 +233,8 @@ fn spawn_session(
             parser: Processor::new(),
         }),
         master: Mutex::new(pair.master),
-        writer: Mutex::new(writer),
-        size: Mutex::new((cols, rows)),
+        writer,
+        size,
     });
 
     let index = {
@@ -676,6 +728,9 @@ pub struct Run {
     pub text: String,
     pub fg: (u8, u8, u8),
     pub bold: bool,
+    pub italic: bool,
+    pub underline: bool,
+    pub strikethrough: bool,
 }
 
 pub struct Snapshot {
@@ -746,12 +801,24 @@ pub fn snapshot(rows: usize) -> Snapshot {
         }
 
         let bold = cell.flags.contains(Flags::BOLD);
+        let italic = cell.flags.contains(Flags::ITALIC);
+        let underline = cell.flags.intersects(
+            Flags::UNDERLINE
+                | Flags::DOUBLE_UNDERLINE
+                | Flags::UNDERCURL
+                | Flags::DOTTED_UNDERLINE
+                | Flags::DASHED_UNDERLINE,
+        );
+        let strikethrough = cell.flags.contains(Flags::STRIKEOUT);
         match current.as_mut() {
             Some(run)
                 if run.row == row
                     && run.col + run.text.chars().count() == col
                     && run.fg == fg
-                    && run.bold == bold =>
+                    && run.bold == bold
+                    && run.italic == italic
+                    && run.underline == underline
+                    && run.strikethrough == strikethrough =>
             {
                 run.text.push(ch);
             }
@@ -765,6 +832,9 @@ pub fn snapshot(rows: usize) -> Snapshot {
                     text: ch.to_string(),
                     fg,
                     bold,
+                    italic,
+                    underline,
+                    strikethrough,
                 });
             }
         }

@@ -9,12 +9,13 @@ use objc2::runtime::Sel;
 use objc2::{define_class, msg_send, AllocAnyThread, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
     NSAttributedStringNSStringDrawing, NSBezierPath, NSColor, NSEvent, NSEventModifierFlags,
-    NSFont, NSFontAttributeName, NSForegroundColorAttributeName, NSGraphicsContext, NSPasteboard,
-    NSPasteboardTypeString, NSStringDrawing, NSTextInputClient, NSView,
+    NSFont, NSFontAttributeName, NSFontManager, NSFontTraitMask, NSForegroundColorAttributeName,
+    NSGraphicsContext, NSPasteboard, NSPasteboardTypeString, NSStrikethroughStyleAttributeName,
+    NSStringDrawing, NSTextInputClient, NSUnderlineStyleAttributeName, NSView,
 };
 use objc2_foundation::{
     NSArray, NSAttributedString, NSAttributedStringKey, NSDictionary, NSMutableAttributedString,
-    NSNotFound, NSPoint, NSRange, NSRangePointer, NSRect, NSSize, NSString, NSUInteger,
+    NSNotFound, NSNumber, NSPoint, NSRange, NSRangePointer, NSRect, NSSize, NSString, NSUInteger,
 };
 
 const FONT_SIZE: f64 = 12.0;
@@ -578,11 +579,17 @@ fn draw(view: &HTermView) {
 
     for run in &snapshot.runs {
         let color = rgb_color(run.fg, 1.0);
-        let font = if run.bold {
+        let mut font = if run.bold {
             configured_font(configured_font_size(), true)
         } else {
             metrics.font.clone()
         };
+        if run.italic {
+            if let Some(mtm) = MainThreadMarker::new() {
+                let manager = NSFontManager::sharedFontManager(mtm);
+                font = manager.convertFont_toHaveTrait(&font, NSFontTraitMask::ItalicFontMask);
+            }
+        }
         draw_text(
             &run.text,
             NSPoint::new(
@@ -591,6 +598,8 @@ fn draw(view: &HTermView) {
             ),
             &font,
             &color,
+            run.underline,
+            run.strikethrough,
         );
     }
 
@@ -620,6 +629,8 @@ fn draw(view: &HTermView) {
                     rect.origin,
                     &metrics.font,
                     &rgb_color((0xe6, 0xe6, 0xe6), 1.0),
+                    false,
+                    false,
                 );
             }
         }
@@ -644,7 +655,14 @@ fn draw_tab_bar(metrics: &Metrics, top: f64) {
         } else {
             rgb_color((0x6c, 0x74, 0x80), 0.9)
         };
-        draw_text(&label, NSPoint::new(x, top + 5.0), &metrics.font, &color);
+        draw_text(
+            &label,
+            NSPoint::new(x, top + 5.0),
+            &metrics.font,
+            &color,
+            false,
+            false,
+        );
         x += label.chars().count() as f64 * metrics.cell_w + 16.0;
     }
 }
@@ -676,7 +694,14 @@ fn tab_label(index: usize) -> String {
     format!("{number}  {path}")
 }
 
-fn draw_text(text: &str, point: NSPoint, font: &NSFont, color: &NSColor) {
+fn draw_text(
+    text: &str,
+    point: NSPoint,
+    font: &NSFont,
+    color: &NSColor,
+    underline: bool,
+    strikethrough: bool,
+) {
     let string = NSString::from_str(text);
     let attributed =
         NSMutableAttributedString::initWithString(NSMutableAttributedString::alloc(), &string);
@@ -692,6 +717,22 @@ fn draw_text(text: &str, point: NSPoint, font: &NSFont, color: &NSColor) {
             as_any(&*color),
             NSRange::new(0, length),
         );
+        if underline {
+            let style = NSNumber::numberWithInteger(1);
+            attributed.addAttribute_value_range(
+                NSUnderlineStyleAttributeName,
+                as_any(&*style),
+                NSRange::new(0, length),
+            );
+        }
+        if strikethrough {
+            let style = NSNumber::numberWithInteger(1);
+            attributed.addAttribute_value_range(
+                NSStrikethroughStyleAttributeName,
+                as_any(&*style),
+                NSRange::new(0, length),
+            );
+        }
     }
     attributed.drawAtPoint(point);
 }

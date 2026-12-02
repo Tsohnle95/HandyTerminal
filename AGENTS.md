@@ -84,6 +84,11 @@ does not compile or run the app.
   hides, and reversing direction works inside the same hold. Only a direction
   change issues a command (24 px accumulated); same-direction repeats and
   momentum must never toggle the panel.
+- **Answer terminal queries.** `alacritty_terminal` emits `Event::PtyWrite`,
+  `TextAreaSizeRequest` and `ColorRequest`; the `Proxy` listener writes the replies
+  to the PTY writer. Silently dropping them makes programs that probe the
+  terminal hang or misrender. Text attributes (bold/italic/underline/strike/
+  dim/inverse/hidden) are part of the snapshot, not the raw cell.
 - **Shells are disposable and self-healing.** A long-lived zsh can wedge across
   sleep/wake (commands return instantly with no output; the PTY is healthy and
   the shell state is opaque). ⌘R restarts the active tab's shell in place and a
