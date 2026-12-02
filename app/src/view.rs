@@ -51,6 +51,21 @@ define_class!(
 
         #[unsafe(method(keyDown:))]
         fn key_down(&self, event: &NSEvent) {
+            // While the search bar is open it owns plain keys.
+            if SEARCH.with(|slot| slot.borrow().is_some()) {
+                handle_search_key(self, event);
+                return;
+            }
+            // Cmd+F opens the in-terminal search.
+            if event.modifierFlags().contains(NSEventModifierFlags::Command)
+                && event
+                    .charactersIgnoringModifiers()
+                    .map(|characters| characters.to_string() == "f")
+                    .unwrap_or(false)
+            {
+                open_search();
+                return;
+            }
             // An active composition owns the keyboard until it commits/cancels.
             if self.hasMarkedText() {
                 self.interpretKeyEvents(&NSArray::from_slice(&[event]));
@@ -264,8 +279,15 @@ impl Selection {
     }
 }
 
+struct Search {
+    query: String,
+    matches: Vec<(i32, usize, usize)>,
+    current: usize,
+}
+
 thread_local! {
     static VIEW: RefCell<Option<Retained<HTermView>>> = const { RefCell::new(None) };
+    static SEARCH: RefCell<Option<Search>> = const { RefCell::new(None) };
     static SELECTION: RefCell<Option<Selection>> = const { RefCell::new(None) };
     static DRAGGING: Cell<bool> = const { Cell::new(false) };
     /// Input-method preedit (marked text) and its selected range.
@@ -524,6 +546,35 @@ fn draw(view: &HTermView) {
     let top = content_top();
     draw_tab_bar(&metrics, top);
 
+    if let Some((query, count, current)) = SEARCH.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .map(|search| (search.query.clone(), search.matches.len(), search.current))
+    }) {
+        let label = if query.is_empty() {
+            "Find".to_string()
+        } else if count == 0 {
+            format!("Find: {query}   no matches")
+        } else {
+            format!("Find: {query}   {}/{}", current + 1, count)
+        };
+        let width = label.chars().count() as f64 * metrics.cell_w + 16.0;
+        let x = (bounds.size.width - pad_x() - width).max(pad_x());
+        rgb_color((0x12, 0x14, 0x18), 0.92).setFill();
+        NSBezierPath::fillRect(NSRect::new(
+            NSPoint::new(x, top + 2.0),
+            NSSize::new(width, TAB_BAR_H - 4.0),
+        ));
+        draw_text(
+            &label,
+            NSPoint::new(x + 8.0, top + 6.0),
+            &metrics.font,
+            &rgb_color((0xf4, 0xf6, 0xf9), 1.0),
+            false,
+            false,
+        );
+    }
+
     let (cols, rows) = grid_dims(bounds.size.width, bounds.size.height, top, &metrics);
     crate::term::resize(cols, rows);
 
@@ -570,6 +621,41 @@ fn draw(view: &HTermView) {
             NSColor::selectedTextBackgroundColor()
                 .colorWithAlphaComponent(0.3)
                 .setFill();
+            NSBezierPath::fillRect(rect);
+        }
+    }
+
+    if let Some((matches, current)) = SEARCH.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .map(|search| (search.matches.clone(), search.current))
+    }) {
+        let offset = crate::term::display_offset().unwrap_or(0) as i32;
+        for (index, (line, start, end)) in matches.iter().enumerate() {
+            let row = line + offset;
+            if row < 0 || row as usize >= rows as usize {
+                continue;
+            }
+            let active = index == current;
+            let rect = NSRect::new(
+                NSPoint::new(
+                    pad_x() + *start as f64 * metrics.cell_w,
+                    top + TAB_BAR_H + row as f64 * metrics.cell_h,
+                ),
+                NSSize::new(
+                    end.saturating_sub(*start) as f64 * metrics.cell_w,
+                    metrics.cell_h,
+                ),
+            );
+            rgb_color(
+                if active {
+                    (0xff, 0xc8, 0x4a)
+                } else {
+                    (0xff, 0xe9, 0x9a)
+                },
+                if active { 0.45 } else { 0.22 },
+            )
+            .setFill();
             NSBezierPath::fillRect(rect);
         }
     }
@@ -904,6 +990,131 @@ fn select_all(view: &HTermView) {
     request_redraw();
 }
 
+/// Test hook: advance to the next search match.
+pub fn search_next() {
+    advance_search(1);
+}
+
+/// Test hook: open search pre-filled with `query`.
+pub fn search_demo(query: &str) {
+    SEARCH.with(|slot| {
+        *slot.borrow_mut() = Some(Search {
+            query: query.to_string(),
+            matches: Vec::new(),
+            current: 0,
+        });
+    });
+    refresh_search();
+}
+
+fn open_search() {
+    SEARCH.with(|slot| {
+        *slot.borrow_mut() = Some(Search {
+            query: String::new(),
+            matches: Vec::new(),
+            current: 0,
+        });
+    });
+    request_redraw();
+}
+
+fn close_search() {
+    SEARCH.with(|slot| *slot.borrow_mut() = None);
+    request_redraw();
+}
+
+fn refresh_search() {
+    SEARCH.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        let Some(search) = guard.as_mut() else {
+            return;
+        };
+        let matches = crate::term::search(&search.query);
+        let top = crate::term::top_line();
+        let current = matches.iter().position(|entry| entry.0 >= top).unwrap_or(0);
+        search.matches = matches;
+        search.current = current;
+        if let Some(entry) = search.matches.get(current) {
+            crate::term::scroll_to_line(entry.0);
+        }
+    });
+    request_redraw();
+}
+
+fn advance_search(direction: i32) {
+    SEARCH.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        let Some(search) = guard.as_mut() else {
+            return;
+        };
+        if search.matches.is_empty() {
+            return;
+        }
+        let len = search.matches.len() as i32;
+        let next = ((search.current as i32 + direction) % len + len) % len;
+        search.current = next as usize;
+        if let Some(entry) = search.matches.get(search.current) {
+            crate::term::scroll_to_line(entry.0);
+        }
+    });
+    request_redraw();
+}
+
+fn handle_search_key(_view: &HTermView, event: &NSEvent) {
+    let flags = event.modifierFlags();
+    match event.keyCode() {
+        53 => {
+            close_search();
+            return;
+        }
+        36 => {
+            advance_search(if flags.contains(NSEventModifierFlags::Shift) {
+                -1
+            } else {
+                1
+            });
+            return;
+        }
+        51 => {
+            SEARCH.with(|slot| {
+                if let Some(search) = slot.borrow_mut().as_mut() {
+                    search.query.pop();
+                }
+            });
+            refresh_search();
+            return;
+        }
+        _ => {}
+    }
+    if flags.contains(NSEventModifierFlags::Command)
+        && event
+            .charactersIgnoringModifiers()
+            .map(|characters| characters.to_string() == "f")
+            .unwrap_or(false)
+    {
+        close_search();
+        return;
+    }
+    if flags.intersects(
+        NSEventModifierFlags::Command
+            | NSEventModifierFlags::Control
+            | NSEventModifierFlags::Option,
+    ) {
+        return;
+    }
+    if let Some(characters) = event.characters() {
+        let text = characters.to_string();
+        if !text.is_empty() && text.chars().all(|ch| !ch.is_control()) {
+            SEARCH.with(|slot| {
+                if let Some(search) = slot.borrow_mut().as_mut() {
+                    search.query.push_str(&text);
+                }
+            });
+            refresh_search();
+        }
+    }
+}
+
 fn handle_wheel(view: &HTermView, event: &NSEvent) {
     let delta = event.scrollingDeltaY();
     if delta == 0.0 {
@@ -1051,8 +1262,26 @@ fn open_tab(view: &HTermView) {
 }
 
 fn encode_key(event: &NSEvent, modifiers: NSEventModifierFlags) -> Vec<u8> {
-    let app_cursor = crate::term::app_cursor_keys();
-    match event.keyCode() {
+    encode_key_parts(
+        event.keyCode(),
+        event.characters().map(|chars| chars.to_string()),
+        event
+            .charactersIgnoringModifiers()
+            .map(|chars| chars.to_string()),
+        modifiers,
+        crate::term::app_cursor_keys(),
+    )
+}
+
+/// Pure key encoding (no AppKit types), so it can be unit tested.
+fn encode_key_parts(
+    key_code: u16,
+    characters: Option<String>,
+    characters_ignoring: Option<String>,
+    modifiers: NSEventModifierFlags,
+    app_cursor: bool,
+) -> Vec<u8> {
+    match key_code {
         36 => return b"\r".to_vec(),                     // Return
         48 => return b"\t".to_vec(),                     // Tab
         51 => return vec![0x7f],                         // Delete
@@ -1069,8 +1298,8 @@ fn encode_key(event: &NSEvent, modifiers: NSEventModifierFlags) -> Vec<u8> {
     }
 
     if modifiers.contains(NSEventModifierFlags::Control) {
-        if let Some(chars) = event.charactersIgnoringModifiers() {
-            if let Some(ch) = chars.to_string().chars().next() {
+        if let Some(chars) = characters_ignoring {
+            if let Some(ch) = chars.chars().next() {
                 let upper = ch.to_ascii_uppercase() as u32;
                 if (0x40..=0x5f).contains(&upper) {
                     return vec![(upper & 0x1f) as u8];
@@ -1079,10 +1308,7 @@ fn encode_key(event: &NSEvent, modifiers: NSEventModifierFlags) -> Vec<u8> {
         }
     }
 
-    match event.characters() {
-        Some(text) => text.to_string().into_bytes(),
-        None => Vec::new(),
-    }
+    characters.map(String::into_bytes).unwrap_or_default()
 }
 
 fn cursor_sequence(final_byte: u8, app_cursor: bool) -> Vec<u8> {
@@ -1104,4 +1330,69 @@ fn rgb_color(rgb: (u8, u8, u8), alpha: f64) -> Retained<NSColor> {
 
 fn as_any<T: objc2::Message>(object: &T) -> &AnyObject {
     unsafe { &*(object as *const T as *const AnyObject) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn plain() -> NSEventModifierFlags {
+        NSEventModifierFlags::empty()
+    }
+
+    #[test]
+    fn control_keys() {
+        assert_eq!(encode_key_parts(36, None, None, plain(), false), b"\r");
+        assert_eq!(encode_key_parts(48, None, None, plain(), false), b"\t");
+        assert_eq!(encode_key_parts(51, None, None, plain(), false), vec![0x7f]);
+        assert_eq!(encode_key_parts(53, None, None, plain(), false), vec![0x1b]);
+    }
+
+    #[test]
+    fn arrows_follow_cursor_mode() {
+        assert_eq!(encode_key_parts(123, None, None, plain(), false), b"\x1b[D");
+        assert_eq!(encode_key_parts(123, None, None, plain(), true), b"\x1bOD");
+        assert_eq!(encode_key_parts(126, None, None, plain(), false), b"\x1b[A");
+        assert_eq!(encode_key_parts(126, None, None, plain(), true), b"\x1bOA");
+    }
+
+    #[test]
+    fn ctrl_letters_become_control_codes() {
+        assert_eq!(
+            encode_key_parts(
+                8,
+                None,
+                Some("c".into()),
+                NSEventModifierFlags::Control,
+                false
+            ),
+            vec![0x03]
+        );
+        assert_eq!(
+            encode_key_parts(
+                1,
+                None,
+                Some("s".into()),
+                NSEventModifierFlags::Control,
+                false
+            ),
+            vec![0x13]
+        );
+    }
+
+    #[test]
+    fn printable_text_passes_through() {
+        assert_eq!(
+            encode_key_parts(0, Some("a".into()), Some("a".into()), plain(), false),
+            b"a"
+        );
+        assert_eq!(
+            encode_key_parts(0, Some("é".into()), Some("é".into()), plain(), false),
+            "é".as_bytes()
+        );
+        assert_eq!(
+            encode_key_parts(0, None, None, plain(), false),
+            Vec::<u8>::new()
+        );
+    }
 }

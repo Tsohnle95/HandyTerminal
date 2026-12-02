@@ -614,6 +614,88 @@ pub fn mouse_motion() -> bool {
         .unwrap_or(false)
 }
 
+/// Case-insensitive matches of `query` in the scrollback + screen, as
+/// `(grid line, start column, end column exclusive)`.
+pub fn search(query: &str) -> Vec<(i32, usize, usize)> {
+    let Some(session) = active_session() else {
+        return Vec::new();
+    };
+    let Ok(terminal) = session.terminal.lock() else {
+        return Vec::new();
+    };
+    search_in(&terminal.term, query)
+}
+
+fn search_in(term: &Term<Proxy>, query: &str) -> Vec<(i32, usize, usize)> {
+    if query.is_empty() {
+        return Vec::new();
+    }
+    let columns = term.columns();
+    let screen = term.screen_lines() as i32;
+    let history = term.total_lines() as i32 - screen;
+    let needle = query.to_lowercase();
+    let mut matches = Vec::new();
+    for line in -history..screen {
+        let mut text = String::new();
+        let mut columns_of: Vec<usize> = Vec::with_capacity(columns);
+        for column in 0..columns {
+            let cell = &term.grid()[Point::new(Line(line), Column(column))];
+            if cell
+                .flags
+                .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+            {
+                continue;
+            }
+            text.push(cell.c);
+            columns_of.push(column);
+        }
+        let haystack = text.to_lowercase();
+        let mut from = 0;
+        while let Some(offset) = haystack[from..].find(&needle) {
+            let at = from + offset;
+            let last = at + needle.chars().count() - 1;
+            if let (Some(&start), Some(&end)) = (columns_of.get(at), columns_of.get(last)) {
+                matches.push((line, start, end + 1));
+            }
+            from = at + 1;
+            if matches.len() >= 1000 {
+                return matches;
+            }
+        }
+    }
+    matches
+}
+
+/// Grid line at the top of the viewport (negative for scrollback).
+pub fn top_line() -> i32 {
+    active_session()
+        .and_then(|session| {
+            session
+                .terminal
+                .lock()
+                .ok()
+                .map(|t| -(t.term.renderable_content().display_offset as i32))
+        })
+        .unwrap_or(0)
+}
+
+/// Scroll so `line` is at the top of the viewport.
+pub fn scroll_to_line(line: i32) {
+    if let Some(session) = active_session() {
+        if let Ok(mut terminal) = session.terminal.lock() {
+            let current = terminal.term.renderable_content().display_offset as i32;
+            let target = (-line).max(0);
+            let delta = target - current;
+            if delta != 0 {
+                terminal
+                    .term
+                    .scroll_display(alacritty_terminal::grid::Scroll::Delta(delta));
+            }
+        }
+        request_redraw();
+    }
+}
+
 /// Text in the viewport rectangle (top-left to bottom-right, 0-based rows).
 pub fn selection_text(start: (usize, usize), end: (usize, usize)) -> String {
     let Some(session) = active_session() else {
@@ -649,6 +731,9 @@ pub fn selection_text(start: (usize, usize), end: (usize, usize)) -> String {
                 continue;
             }
             line_text.push(cell.c);
+            if let Some(zerowidth) = cell.zerowidth() {
+                line_text.extend(zerowidth.iter());
+            }
         }
         while line_text.ends_with(' ') {
             line_text.pop();
@@ -725,6 +810,8 @@ pub fn app_cursor_keys() -> bool {
 pub struct Run {
     pub row: usize,
     pub col: usize,
+    /// First column after this run (wide glyphs advance two columns).
+    pub end_col: usize,
     pub text: String,
     pub fg: (u8, u8, u8),
     pub bold: bool,
@@ -810,10 +897,13 @@ pub fn snapshot(rows: usize) -> Snapshot {
                 | Flags::DASHED_UNDERLINE,
         );
         let strikethrough = cell.flags.contains(Flags::STRIKEOUT);
+        let wide = cell.flags.contains(Flags::WIDE_CHAR);
+        let end_col = col + if wide { 2 } else { 1 };
+        let zerowidth = cell.zerowidth().unwrap_or(&[]);
         match current.as_mut() {
             Some(run)
                 if run.row == row
-                    && run.col + run.text.chars().count() == col
+                    && run.end_col == col
                     && run.fg == fg
                     && run.bold == bold
                     && run.italic == italic
@@ -821,15 +911,21 @@ pub fn snapshot(rows: usize) -> Snapshot {
                     && run.strikethrough == strikethrough =>
             {
                 run.text.push(ch);
+                run.text.extend(zerowidth.iter());
+                run.end_col = end_col;
             }
             _ => {
                 if let Some(run) = current.take() {
                     snapshot.runs.push(run);
                 }
+                let mut text = String::new();
+                text.push(ch);
+                text.extend(zerowidth.iter());
                 current = Some(Run {
                     row,
                     col,
-                    text: ch.to_string(),
+                    end_col,
+                    text,
                     fg,
                     bold,
                     italic,
@@ -917,4 +1013,49 @@ fn dim(color: (u8, u8, u8)) -> (u8, u8, u8) {
         (color.1 as u16 * 2 / 3) as u8,
         (color.2 as u16 * 2 / 3) as u8,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn term_with(text: &str) -> Term<Proxy> {
+        let writer = Arc::new(Mutex::new(
+            Box::new(std::io::sink()) as Box<dyn Write + Send>
+        ));
+        let size = Arc::new(Mutex::new((80, 24)));
+        let config = TermConfig {
+            scrolling_history: 100,
+            ..TermConfig::default()
+        };
+        let mut term = Term::new(config, &Dims { cols: 80, rows: 24 }, Proxy { writer, size });
+        let mut parser: Processor = Processor::new();
+        parser.advance(&mut term, text.as_bytes());
+        term
+    }
+
+    #[test]
+    fn search_is_case_insensitive() {
+        let term = term_with("hello world\r\nsecond line\r\n");
+        let matches = search_in(&term, "WORLD");
+        assert!(
+            matches
+                .iter()
+                .any(|&(line, start, end)| line == 0 && start == 6 && end == 11),
+            "expected (0,6,11), got {matches:?}"
+        );
+    }
+
+    #[test]
+    fn search_reports_all_occurrences() {
+        let term = term_with("ab ab ab\r\n");
+        let matches = search_in(&term, "ab");
+        assert!(matches.len() >= 3, "got {matches:?}");
+    }
+
+    #[test]
+    fn empty_query_matches_nothing() {
+        let term = term_with("anything\r\n");
+        assert!(search_in(&term, "").is_empty());
+    }
 }

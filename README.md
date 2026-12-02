@@ -62,6 +62,7 @@ running.
 | drag in the grid | select text; ⌘C copies it |
 | double-click | select a word |
 | ⌘A | select all visible text |
+| ⌘F | search scrollback (Enter/Shift+Enter next/previous, Esc closes) |
 | ⌘R | restart the active tab's shell (recovery from a wedged shell) |
 
 A menu-bar item (terminal icon) offers Show / Hide Panel, New Tab, Restart Shell

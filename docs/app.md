@@ -123,6 +123,15 @@ same inset the tab strip uses, so text never touches the panel edge and the tab
 labels line up with the first column. Column count, mouse hit-testing, selection
 and the IME candidate rect all use the same inset.
 
+## Search
+
+⌘F opens an inline search bar (right side of the tab strip). Typing filters the
+scrollback and screen case-insensitively; matches are highlighted (the current
+one brighter), the viewport scrolls to the nearest match at or below the current
+top line, and Enter/Shift+Enter walk forward/backward. Esc or ⌘F closes it. The
+matcher walks every grid line including history (`search_in` in `term.rs`), so it
+is covered by unit tests without a window.
+
 ## Selection, copy, mouse
 
 Dragging in the grid selects text (anchored at the press, updated on drag); the
@@ -249,8 +258,7 @@ shell.
 
 ## Known limits
 
-No Esc-to-hide or hide-on-blur yet, no search, no images, and no user config
-file; the renderer is CoreText rather than Metal. The tab strip is always
+No Esc-to-hide or hide-on-blur yet, no images; the renderer is CoreText rather than Metal. The tab strip is always
 reserved (28 px) plus the menu-bar strip. Selection while an application is in
 mouse-reporting mode is not available (Shift-to-override is not implemented).
 

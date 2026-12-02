@@ -32,9 +32,11 @@ tail -f ~/Library/Logs/HandyTerminal.log
 
 There is no automated test suite. `app/src/view.rs` and `panel.rs` have test hooks
 driven by `Contents/Resources/test.conf` in a test bundle (`panel_test`,
-`tabs_test`, `close_test`, `dead_test`, `cwd_test`, `motion_test`, `duration_ms`).
+`tabs_test`, `close_test`, `dead_test`, `cwd_test`, `motion_test`, `search_test`,
+`scroll_test`, `duration_ms`).
 `scripts/verify.py` checks Markdown links, shell syntax, and plist syntax only.
-`cargo test` covers configuration parsing; it does not compile the app end to end.
+`cargo test` covers config parsing, the search matcher and key encoding; it does
+not compile the app end to end.
 
 ## Module map
 
@@ -85,6 +87,10 @@ driven by `Contents/Resources/test.conf` in a test bundle (`panel_test`,
   hides, and reversing direction works inside the same hold. Only a direction
   change issues a command (24 px accumulated); same-direction repeats and
   momentum must never toggle the panel.
+- **Grapheme-aware grid.** The snapshot tracks `end_col` per run so wide glyphs
+  advance two columns and combining marks (cell zero-width chars) are appended to
+  the run text; drawing per run lets CoreText shape them. Selection text keeps
+  zero-width chars too.
 - **Answer terminal queries.** `alacritty_terminal` emits `Event::PtyWrite`,
   `TextAreaSizeRequest` and `ColorRequest`; the `Proxy` listener writes the replies
   to the PTY writer. Silently dropping them makes programs that probe the

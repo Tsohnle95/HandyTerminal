@@ -32,6 +32,7 @@ struct StartupOptions {
     dead_test: bool,
     cwd_test: bool,
     scroll_test: bool,
+    search_test: bool,
     no_gesture: bool,
     duration_ms: Option<f64>,
 }
@@ -143,6 +144,12 @@ fn main() {
             eprintln!("[panel-test] frame origin=({x:.0},{y:.0})");
         });
         panel::after(9.0, || std::process::exit(0));
+    }
+    if options.search_test {
+        panel::after(0.6, panel::request_show);
+        panel::after(1.2, || crate::view::search_demo("5"));
+        panel::after(1.8, || crate::view::search_next());
+        panel::after(6.0, || std::process::exit(0));
     }
     if options.scroll_test {
         panel::after(0.6, panel::request_show);
@@ -295,6 +302,7 @@ fn startup_options() -> StartupOptions {
                         "dead_test" => options.dead_test = value == "1" || value == "true",
                         "cwd_test" => options.cwd_test = value == "1" || value == "true",
                         "scroll_test" => options.scroll_test = value == "1" || value == "true",
+                        "search_test" => options.search_test = value == "1" || value == "true",
                         "no_gesture" => options.no_gesture = value == "1" || value == "true",
                         "duration_ms" => options.duration_ms = value.parse().ok(),
                         "log" => options.log = Some(value.to_string()),
