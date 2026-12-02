@@ -18,11 +18,6 @@ use objc2_foundation::{
     NSNotFound, NSNumber, NSPoint, NSRange, NSRangePointer, NSRect, NSSize, NSString, NSUInteger,
 };
 
-const FONT_SIZE: f64 = 12.0;
-/// Horizontal content padding, like a normal terminal window (the tab strip
-/// uses the same inset so the grid and tabs line up).
-const PAD_X: f64 = 14.0;
-const BG_ALPHA: f64 = 0.55;
 const TAB_BAR_H: f64 = 28.0;
 
 pub struct Metrics {
@@ -201,6 +196,45 @@ define_class!(
         #[unsafe(method(mouseUp:))]
         fn mouse_up(&self, event: &NSEvent) {
             handle_mouse_up(self, event);
+        }
+
+        #[unsafe(method(accessibilityRole))]
+        fn accessibility_role(&self) -> *mut NSString {
+            Retained::autorelease_ptr(NSString::from_str("AXGroup"))
+        }
+
+        #[unsafe(method(accessibilityLabel))]
+        fn accessibility_label(&self) -> *mut NSString {
+            Retained::autorelease_ptr(NSString::from_str("HandyTerminal terminal"))
+        }
+
+        #[unsafe(method(accessibilityHelp))]
+        fn accessibility_help(&self) -> *mut NSString {
+            Retained::autorelease_ptr(NSString::from_str(
+                "Hold ` and scroll to show or hide. Command-T opens a tab.",
+            ))
+        }
+
+        #[unsafe(method(accessibilityValue))]
+        fn accessibility_value(&self) -> *mut NSString {
+            let Some(metrics) = metrics() else {
+                return std::ptr::null_mut();
+            };
+            let bounds = self.bounds();
+            let (cols, rows) = grid_dims(
+                bounds.size.width,
+                bounds.size.height,
+                content_top(),
+                &metrics,
+            );
+            let text = crate::term::selection_text(
+                (0, 0),
+                (
+                    rows.saturating_sub(1) as usize,
+                    cols.saturating_sub(1) as usize,
+                ),
+            );
+            Retained::autorelease_ptr(NSString::from_str(&text))
         }
 
         #[unsafe(method(acceptsFirstMouse:))]
@@ -386,7 +420,7 @@ fn cursor_rect(view: &HTermView) -> Option<NSRect> {
     let (row, col) = snapshot.cursor?;
     Some(NSRect::new(
         NSPoint::new(
-            PAD_X + col as f64 * metrics.cell_w,
+            pad_x() + col as f64 * metrics.cell_w,
             content_top() + TAB_BAR_H + row as f64 * metrics.cell_h,
         ),
         NSSize::new(metrics.cell_w, metrics.cell_h),
@@ -404,65 +438,27 @@ fn metrics() -> Option<Metrics> {
 }
 
 fn grid_dims(width: f64, height: f64, top: f64, metrics: &Metrics) -> (u16, u16) {
-    let cols = ((width - PAD_X * 2.0) / metrics.cell_w).floor().max(1.0) as u16;
+    let cols = ((width - pad_x() * 2.0) / metrics.cell_w).floor().max(1.0) as u16;
     let rows = ((height - top - TAB_BAR_H) / metrics.cell_h)
         .floor()
         .max(1.0) as u16;
     (cols, rows)
 }
 
-fn config_value(key: &str) -> Option<String> {
-    use std::collections::HashMap;
-    use std::sync::OnceLock;
-    static CONFIG: OnceLock<HashMap<String, String>> = OnceLock::new();
-    CONFIG
-        .get_or_init(|| {
-            let Some(home) = std::env::var_os("HOME") else {
-                return HashMap::new();
-            };
-            let path = std::path::PathBuf::from(home).join(".config/handy-terminal/config");
-            let Ok(contents) = std::fs::read_to_string(path) else {
-                return HashMap::new();
-            };
-            contents
-                .lines()
-                .filter_map(|line| {
-                    let line = line.trim();
-                    if line.is_empty() || line.starts_with('#') {
-                        return None;
-                    }
-                    let (key, value) = line.split_once('=')?;
-                    Some((
-                        key.trim().to_ascii_lowercase(),
-                        value.trim().trim_matches('"').to_string(),
-                    ))
-                })
-                .collect()
-        })
-        .get(key)
-        .cloned()
+fn configured_font_size() -> f64 {
+    crate::config::get().font_size
 }
 
-/// Font size: `HT_FONT_SIZE`, then `font_size` in the config file.
-fn configured_font_size() -> f64 {
-    let value = std::env::var("HT_FONT_SIZE")
-        .ok()
-        .or_else(|| config_value("font_size"));
-    value
-        .and_then(|value| value.parse().ok())
-        .filter(|size: &f64| *size >= 6.0 && *size <= 72.0)
-        .unwrap_or(FONT_SIZE)
+/// Horizontal content padding; the tab strip uses the same inset.
+fn pad_x() -> f64 {
+    crate::config::get().padding
 }
 
 /// The system monospaced font (SF Mono) is the native terminal face; `HT_FONT`
 /// can point at any installed PostScript name (e.g. `Menlo`, `SFMono-Regular`,
 /// `JetBrainsMono-Regular`).
 fn configured_font(size: f64, bold: bool) -> Retained<NSFont> {
-    if let Some(name) = std::env::var("HT_FONT")
-        .ok()
-        .filter(|name| !name.is_empty())
-        .or_else(|| config_value("font"))
-    {
+    if let Some(name) = crate::config::get().font.clone() {
         {
             let candidates = if bold {
                 vec![format!("{name}-Bold"), format!("{name} Bold")]
@@ -512,7 +508,8 @@ fn draw(view: &HTermView) {
     let bounds = view.bounds();
     let Some(metrics) = metrics() else { return };
 
-    NSColor::colorWithSRGBRed_green_blue_alpha(0.04, 0.05, 0.07, BG_ALPHA).setFill();
+    NSColor::colorWithSRGBRed_green_blue_alpha(0.04, 0.05, 0.07, crate::config::get().opacity)
+        .setFill();
     NSBezierPath::fillRect(bounds);
 
     // Keep glyph weight from blooming: smooth/antialias text explicitly, the
@@ -535,7 +532,7 @@ fn draw(view: &HTermView) {
     for (row, col, rgb) in &snapshot.backgrounds {
         let rect = NSRect::new(
             NSPoint::new(
-                PAD_X + *col as f64 * metrics.cell_w,
+                pad_x() + *col as f64 * metrics.cell_w,
                 top + TAB_BAR_H + *row as f64 * metrics.cell_h,
             ),
             NSSize::new(metrics.cell_w, metrics.cell_h),
@@ -565,7 +562,7 @@ fn draw(view: &HTermView) {
             }
             let rect = NSRect::new(
                 NSPoint::new(
-                    PAD_X + a as f64 * metrics.cell_w,
+                    pad_x() + a as f64 * metrics.cell_w,
                     top + TAB_BAR_H + row as f64 * metrics.cell_h,
                 ),
                 NSSize::new((b - a + 1) as f64 * metrics.cell_w, metrics.cell_h),
@@ -593,7 +590,7 @@ fn draw(view: &HTermView) {
         draw_text(
             &run.text,
             NSPoint::new(
-                PAD_X + run.col as f64 * metrics.cell_w,
+                pad_x() + run.col as f64 * metrics.cell_w,
                 top + TAB_BAR_H + run.row as f64 * metrics.cell_h,
             ),
             &font,
@@ -606,7 +603,7 @@ fn draw(view: &HTermView) {
     if let Some((row, col)) = snapshot.cursor {
         let rect = NSRect::new(
             NSPoint::new(
-                PAD_X + col as f64 * metrics.cell_w,
+                pad_x() + col as f64 * metrics.cell_w,
                 top + TAB_BAR_H + row as f64 * metrics.cell_h,
             ),
             NSSize::new(metrics.cell_w, metrics.cell_h),
@@ -647,7 +644,7 @@ fn draw_tab_bar(metrics: &Metrics, top: f64) {
     let active = crate::term::active_index();
 
     // Plain text only: "1  ~/code" per tab, active bright, others dim.
-    let mut x = PAD_X;
+    let mut x = pad_x();
     for index in 0..count.min(9) {
         let label = tab_label(index);
         let color = if index == active {
@@ -742,7 +739,7 @@ fn draw_text(
 fn cell_at(view: &HTermView, event: &NSEvent) -> Option<(usize, usize)> {
     let point = view.convertPoint_fromView(event.locationInWindow(), None);
     let top = content_top() + TAB_BAR_H;
-    let x = point.x - PAD_X;
+    let x = point.x - pad_x();
     if point.y < top || x < 0.0 {
         return None;
     }

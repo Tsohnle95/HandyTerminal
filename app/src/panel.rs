@@ -559,7 +559,7 @@ fn geometry(mtm: MainThreadMarker) -> (NSRect, NSRect, f64) {
     let visible = screen.visibleFrame();
     let full = screen.frame();
 
-    let height = (visible.size.height * 0.42).round();
+    let height = (visible.size.height * crate::config::get().height_fraction).round();
     let width = visible.size.width;
     let x = visible.origin.x;
 

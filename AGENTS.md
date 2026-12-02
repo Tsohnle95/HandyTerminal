@@ -20,6 +20,7 @@ cargo build --release --offline --manifest-path app/Cargo.toml
 sh app/scripts/bundle.sh                # -> app/target/HandyTerminal.app
 sh app/scripts/bundle.sh --install      # -> /Applications/HandyTerminal.app
 python3 scripts/verify.py               # static repository gate
+cargo test --release --manifest-path app/Cargo.toml   # unit tests (config etc.)
 ```
 
 Runtime checks (live panel; controlled environment):
@@ -32,8 +33,8 @@ tail -f ~/Library/Logs/HandyTerminal.log
 There is no automated test suite. `app/src/view.rs` and `panel.rs` have test hooks
 driven by `Contents/Resources/test.conf` in a test bundle (`panel_test`,
 `tabs_test`, `close_test`, `dead_test`, `cwd_test`, `motion_test`, `duration_ms`).
-`scripts/verify.py` checks Markdown links, shell syntax, and plist syntax only; it
-does not compile or run the app.
+`scripts/verify.py` checks Markdown links, shell syntax, and plist syntax only.
+`cargo test` covers configuration parsing; it does not compile the app end to end.
 
 ## Module map
 

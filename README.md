@@ -68,20 +68,23 @@ A menu-bar item (terminal icon) offers Show / Hide Panel, New Tab, Restart Shell
 and Quit, so the background app never needs a terminal of its own to control it.
 | scroll over the panel | scroll through scrollback (typing returns to the live prompt) |
 
-## Font
+## Configuration
 
-The terminal uses the system monospaced font (SF Mono) at 12 pt with
-Terminal-style line spacing and Apple Terminal's ANSI palette. To change it,
-create `~/.config/handy-terminal/config` (the app reads it at launch):
+The app reads `~/.config/handy-terminal/config` once at launch (`key = value`,
+`#` comments, unknown keys ignored):
 
 ```ini
-# Any installed font family or PostScript name.
-font = Menlo
+font = Menlo        # any installed font family or PostScript name
 font_size = 12
+padding = 14        # horizontal grid inset, points
+height = 0.42       # panel height as a fraction of the screen
+opacity = 0.55      # background fill over the vibrancy
+scrollback = 2000   # history lines
 ```
 
-`HT_FONT` and `HT_FONT_SIZE` environment variables override the file, which is
-handy for trying faces without editing the config.
+Every key has an environment override for quick experiments: `HT_FONT`,
+`HT_FONT_SIZE`, `HT_PADDING`, `HT_HEIGHT`, `HT_OPACITY`, `HT_SCROLLBACK`.
+Restart the app after changing anything.
 
 ## Project layout
 

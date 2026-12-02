@@ -69,6 +69,12 @@ every 2 s.
 
 ## Fonts and configuration
 
+Configuration is parsed once at launch by `app/src/config.rs` from
+`~/.config/handy-terminal/config` (key = value; out-of-range values are clamped;
+environment variables `HT_FONT`, `HT_FONT_SIZE`, `HT_PADDING`, `HT_HEIGHT`,
+`HT_OPACITY`, `HT_SCROLLBACK` override the file). Keys: `font`, `font_size`,
+`padding`, `height` (fraction), `opacity`, `scrollback`.
+
 Text is drawn with CoreText from the system monospaced font (SF Mono) at 12 pt
 with 15% extra leading (Terminal-style), and the ANSI palette follows Apple
 Terminal's default (muted), which keeps red/colored output from looking bold;

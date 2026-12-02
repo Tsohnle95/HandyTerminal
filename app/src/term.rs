@@ -210,7 +210,7 @@ fn spawn_session(
     let size = Arc::new(Mutex::new((cols, rows)));
 
     let config = TermConfig {
-        scrolling_history: 2000,
+        scrolling_history: crate::config::get().scrollback,
         ..TermConfig::default()
     };
     let term = Term::new(

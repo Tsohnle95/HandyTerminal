@@ -4,6 +4,7 @@
 //! Cmd+Option+backtick, hosting a real PTY-backed terminal grid.
 //! See `.agent/tasks/native-panel-app.md`.
 
+mod config;
 mod gesture;
 mod hotkey;
 mod panel;
