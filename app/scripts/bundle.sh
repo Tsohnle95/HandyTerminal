@@ -39,6 +39,12 @@ PLIST
 
 cp "$ROOT/target/release/handy-terminal" "$BIN"
 
+# A test bundle uses its own identifier so LaunchServices (and the app's own
+# single-instance guard) can tell it apart from the installed copy.
+if [ -n "${HT_BUNDLE_ID:-}" ]; then
+  sed -i '' "s/com\.tssohnle\.handyterminal/$HT_BUNDLE_ID/" "$APP/Contents/Info.plist"
+fi
+
 # Optional test config (demo/exec/log/gesture_test/tabs_test); must be in the
 # bundle before signing so the signature stays valid.
 if [ -f "$ROOT/test.conf" ]; then

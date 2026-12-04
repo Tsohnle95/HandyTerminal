@@ -35,6 +35,9 @@ struct StartupOptions {
     search_test: bool,
     no_gesture: bool,
     duration_ms: Option<f64>,
+    /// `type=<text>@<seconds>` test seam: type text into the active tab's PTY
+    /// (bracketed paste, then Return) at that moment.
+    typed: Vec<(String, f64)>,
 }
 
 fn main() {
@@ -69,8 +72,12 @@ fn main() {
     std::mem::forget(activity);
 
     // Enforce a single instance: two copies would each own a tap and a panel,
-    // so one gesture could show in one and hide in the other.
+    // so one gesture could show in one and hide in the other. A test bundle
+    // (`HT_TEST_SECOND_INSTANCE=1`, launched with no gesture) is the one
+    // exception: it lets a change be exercised without killing the user's live
+    // terminal, which is the difference between a testable fix and a guess.
     let me = std::process::id();
+    let allow_second = env::var("HT_TEST_SECOND_INSTANCE").ok().as_deref() == Some("1");
     let running = NSRunningApplication::runningApplicationsWithBundleIdentifier(
         &NSString::from_str("com.tssohnle.handyterminal"),
     );
@@ -78,8 +85,12 @@ fn main() {
         .iter()
         .any(|app| app.processIdentifier() as u32 != me)
     {
-        eprintln!("[app] another HandyTerminal instance is running; exiting");
-        std::process::exit(0);
+        if allow_second {
+            eprintln!("[app] second instance allowed (HT_TEST_SECOND_INSTANCE)");
+        } else {
+            eprintln!("[app] another HandyTerminal instance is running; exiting");
+            std::process::exit(0);
+        }
     }
 
     if NSBundle::mainBundle().bundleIdentifier().is_none() {
@@ -137,13 +148,19 @@ fn main() {
     if options.demo {
         demo_schedule();
     }
+    for (text, at) in options.typed.clone() {
+        panel::after(at, move || term::test_type(&text));
+    }
     if options.panel_test {
         panel::after(0.6, panel::request_show);
+        panel::after(1.0, || {
+            eprintln!("[panel-test] {}", panel::debug_state());
+        });
         panel::after(2.0, || {
             let (x, y) = panel::debug_state_pair();
             eprintln!("[panel-test] frame origin=({x:.0},{y:.0})");
         });
-        panel::after(9.0, || std::process::exit(0));
+        panel::after(14.0, || std::process::exit(0));
     }
     if options.search_test {
         panel::after(0.6, panel::request_show);
@@ -305,6 +322,13 @@ fn startup_options() -> StartupOptions {
                         "search_test" => options.search_test = value == "1" || value == "true",
                         "no_gesture" => options.no_gesture = value == "1" || value == "true",
                         "duration_ms" => options.duration_ms = value.parse().ok(),
+                        "type" => {
+                            if let Some((text, at)) = value.rsplit_once('@') {
+                                if let Ok(at) = at.parse() {
+                                    options.typed.push((text.to_string(), at));
+                                }
+                            }
+                        }
                         "log" => options.log = Some(value.to_string()),
                         _ => {}
                     }

@@ -91,6 +91,13 @@ not compile the app end to end.
   advance two columns and combining marks (cell zero-width chars) are appended to
   the run text; drawing per run lets CoreText shape them. Selection text keeps
   zero-width chars too.
+- **Terminal typography, not text-view typography.** Cell height is the font box
+  (`ascender - descender + leading`) rounded up to a whole pixel — no extra
+  leading — and cell width is the `M` advance. Column/row origins, run starts,
+  cursor and selection edges are snapped to whole device pixels, and the context
+  draws with plain antialiasing: font smoothing (stem darkening) and subpixel
+  glyph origins are **off**. Changing these knobs is what makes the grid look
+  soft, airy and unlike Terminal.app; do not "improve" the line height.
 - **Answer terminal queries.** `alacritty_terminal` emits `Event::PtyWrite`,
   `TextAreaSizeRequest` and `ColorRequest`; the `Proxy` listener writes the replies
   to the PTY writer. Silently dropping them makes programs that probe the
@@ -110,6 +117,20 @@ not compile the app end to end.
   through `interpretKeyEvents`; a composition owns the keyboard until it commits.
   Routing every key through the input context is not acceptable: the panel is
   non-activating and ordinary typing must stay native-terminal predictable.
+- **Panel state other threads read must be published, not thread-local.** The
+  panel lives in a main-thread `thread_local`. `is_shown`, `contains_point` and
+  `main_screen_height` are called from the 1 Hz refresh thread and the gesture
+  tap, so they read published atomics/a mutex (`SHOWN`, `FRAME`,
+  `MAIN_HEIGHT`) updated by `show`/`hide`. Reading the thread-local from those
+  threads always said "no panel", which silently disabled the refresh net and
+  wheel-over-panel scrolling — a dropped repaint then left the terminal showing
+  an old frame forever, indistinguishable from a dead shell.
+- **Shells inherit the session, not the launcher.** `term::spawn_session` scrubs
+  the variables that describe how the app itself was started (`TERM` is forced,
+  `LANG` is normalised off `C`/`C.UTF-8`, and `DSH_*`, `ELECTRON_RUN_AS_NODE`,
+  `COMMAND_MODE`, `NO_COLOR`, `PAGER`, `GIT_PAGER`, `__CFBundleIdentifier`, `_`,
+  `MallocNanoZone` are removed). A shell started by a dev-tool session must not
+  build differently from the same shell in Terminal.app.
 - **Never let the app nap.** The panel never activates the app, so macOS can App
   Nap/throttle it; a `NSProcessInfo` user-initiated activity is held for the app
   lifetime. Removing it makes the terminal appear frozen while the shell
@@ -122,13 +143,20 @@ not compile the app end to end.
 
 ## Testing rules
 
-- Do **not** `pkill -f 'HandyTerminal.app/...'` broadly: it kills the installed
-  app the user is running. Target only `app/target/HandyTerminal.app`.
+- Do **not** `pkill -f 'HandyTerminal.app/...'` broadly: it matches the installed
+  `/Applications` copy and kills the app the user is running. Kill the pid you
+  started, or match `app/target/HandyTerminal.app`, never both.
 - Launch test bundles directly (`app/target/HandyTerminal.app/Contents/MacOS/…`)
-  or with `open -n`; the DSH sandbox can block `openpty`, so a direct launch from
-  a sandboxed shell may have no shell while still testing panel behaviour.
-- The single-instance guard blocks a test bundle while the installed app runs;
-  quit the installed app first, and relaunch it afterwards.
+  or with `open -n`; a sandboxed shell can block `openpty`, so launch with file
+  access or the panel will have no shell while still testing panel behaviour.
+- Build a test bundle with `HT_BUNDLE_ID=com.tssohnle.handyterminal.test sh
+  app/scripts/bundle.sh` and launch it with `HT_TEST_SECOND_INSTANCE=1`; that is
+  the supported way to exercise the app while the user's installed copy keeps
+  running. `type=<text>@<seconds>` in `test.conf` types through the same PTY path
+  as ⌘V + Return, so the whole shell → grid → screen chain can be driven without
+  a human. Never install a bundle that contains `test.conf`.
+- `HT_TRACE=<path>` records every byte written to and read from the PTY plus the
+  painted grid; use it before guessing whether the shell or the screen failed.
 - Verify visual changes with a screenshot of the *display the panel landed on*
   (geometry uses the screen under the pointer).
 

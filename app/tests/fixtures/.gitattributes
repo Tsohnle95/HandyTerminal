@@ -1,0 +1,2 @@
+# Raw PTY captures used by the replay tests; never convert line endings.
+*.bin -text -diff

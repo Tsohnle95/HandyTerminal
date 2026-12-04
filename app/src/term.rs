@@ -7,6 +7,7 @@ use std::ffi::c_void;
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Instant;
 
 use alacritty_terminal::event::{Event, EventListener, WindowSize};
 use alacritty_terminal::grid::Dimensions;
@@ -19,9 +20,170 @@ use portable_pty::{native_pty_system, CommandBuilder, MasterPty, PtySize};
 const DEFAULT_FG: (u8, u8, u8) = (0xc7, 0xc7, 0xc7);
 const DEFAULT_BG: (u8, u8, u8) = (0x0a, 0x0c, 0x0f);
 
+/// Byte-level trace, enabled by `HT_TRACE=<path>`.
+///
+/// The idle-based `[pty] output` line only shows reads that follow a pause, so
+/// it cannot tell "the shell printed nothing" from "the app read it but never
+/// painted it". With a trace every byte written to the PTY (`in`), every byte
+/// read from it (`out`), and the resulting screen (`grid`) are recorded in
+/// order, which is what actually answers that question.
+static TRACE: OnceLock<Mutex<Option<std::fs::File>>> = OnceLock::new();
+static TRACE_START: OnceLock<Instant> = OnceLock::new();
+
+fn trace_enabled() -> bool {
+    TRACE
+        .get_or_init(|| {
+            let Ok(path) = std::env::var("HT_TRACE") else {
+                return Mutex::new(None);
+            };
+            let file = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&path)
+                .map_err(|err| eprintln!("[trace] cannot open {path}: {err}"))
+                .ok();
+            if file.is_some() {
+                eprintln!("[trace] writing {path}");
+            }
+            Mutex::new(file)
+        })
+        .lock()
+        .map(|file| file.is_some())
+        .unwrap_or(false)
+}
+
+/// Printable rendering of a byte stream: escapes stay visible and long reads
+/// are cut, so one line per read is enough to identify what arrived.
+fn escape_bytes(bytes: &[u8], limit: usize) -> String {
+    let mut out = String::new();
+    for &byte in bytes.iter().take(limit) {
+        match byte {
+            b'\n' => out.push_str("\\n"),
+            b'\r' => out.push_str("\\r"),
+            b'\t' => out.push_str("\\t"),
+            0x1b => out.push_str("\\e"),
+            0x20..=0x7e => out.push(byte as char),
+            _ => out.push_str(&format!("\\x{byte:02x}")),
+        }
+    }
+    if bytes.len() > limit {
+        out.push_str("…");
+    }
+    out
+}
+
+fn trace_line(kind: &str, size: usize, body: &str) {
+    if !trace_enabled() {
+        return;
+    }
+    let start = TRACE_START.get_or_init(Instant::now);
+    let stamp = start.elapsed().as_secs_f64();
+    if let Some(mutex) = TRACE.get() {
+        if let Ok(mut guard) = mutex.lock() {
+            if let Some(file) = guard.as_mut() {
+                let _ = writeln!(file, "[trace] {kind} {stamp:9.3}s {size:5}b {body}");
+                let _ = file.flush();
+            }
+        }
+    }
+}
+
+fn trace_bytes(kind: &str, bytes: &[u8]) {
+    if trace_enabled() {
+        trace_line(
+            kind,
+            bytes.len(),
+            &format!("\"{}\"", escape_bytes(bytes, 160)),
+        );
+    }
+}
+
+/// The visible screen as text, one string per row. Used by the trace and by the
+/// unit tests that prove output reaches the grid.
+fn render_rows(term: &Term<Proxy>, rows: usize) -> Vec<String> {
+    let offset = term.renderable_content().display_offset;
+    let mut lines: Vec<String> = Vec::new();
+    for indexed in term.renderable_content().display_iter {
+        let line = indexed.point.line.0;
+        if line < 0 {
+            continue;
+        }
+        let row = line as usize + offset;
+        if row >= rows {
+            continue;
+        }
+        let col = indexed.point.column.0;
+        while lines.len() <= row {
+            lines.push(String::new());
+        }
+        let text = &mut lines[row];
+        while text.chars().count() <= col {
+            text.push(' ');
+        }
+        text.push(indexed.cell.c);
+    }
+    lines
+}
+
+/// Dump the active screen to the trace when it changed. Called from the 1 Hz
+/// refresh while the panel is up, so a frozen screen still leaves a record of
+/// what the grid actually holds.
+pub fn trace_screen() {
+    if !trace_enabled() {
+        return;
+    }
+    let Some(session) = active_session() else {
+        return;
+    };
+    let (cols, rows) = session.size.lock().map(|size| *size).unwrap_or((80, 24));
+    let Ok(terminal) = session.terminal.lock() else {
+        return;
+    };
+    let lines = render_rows(&terminal.term, rows as usize);
+    drop(terminal);
+    trace_line("grid", lines.len(), &format!("{cols}x{rows}"));
+    for (index, line) in lines.iter().enumerate() {
+        trace_line("grid", index, &format!("|{line}"));
+    }
+}
+
 struct Terminal {
     term: Term<Proxy>,
     parser: Processor,
+}
+
+/// Variables that describe *how HandyTerminal itself was started*, not the
+/// user's session. A shell that inherits them behaves differently from
+/// Terminal.app: `TERM=dumb`, `ELECTRON_RUN_AS_NODE=1`, `NO_COLOR`, `PAGER=cat`
+/// and a dev tool's `DSH_*` markers can all change what a command prints, which
+/// is indistinguishable from a broken terminal. Identity, locale, PATH and
+/// TMPDIR are passed through, because that is what a terminal hands its shell.
+const LAUNCH_CONTEXT_VARS: [&str; 8] = [
+    "ELECTRON_RUN_AS_NODE",
+    "COMMAND_MODE",
+    "NO_COLOR",
+    "PAGER",
+    "GIT_PAGER",
+    "_",
+    "MallocNanoZone",
+    // A terminal tells the shell which terminal it is through TERM_PROGRAM;
+    // leaving another app's bundle id behind misleads tools that read it.
+    "__CFBundleIdentifier",
+];
+
+fn sanitize_environment(cmd: &mut CommandBuilder) {
+    for key in LAUNCH_CONTEXT_VARS {
+        cmd.env_remove(key);
+    }
+    // Namespaced markers from whatever launched the app (a DSH shell exports
+    // DSH_SHELL=1, a CI runner exports its own) must not look like the user's
+    // settings inside the terminal.
+    let names: Vec<String> = std::env::vars().map(|(key, _)| key).collect();
+    for key in names {
+        if key.starts_with("DSH_") {
+            cmd.env_remove(&key);
+        }
+    }
 }
 
 /// Answers the terminal queries that `alacritty_terminal` produces (device
@@ -187,7 +349,12 @@ fn spawn_session(
     ] {
         cmd.env(key, value);
     }
-    if std::env::var_os("LANG").is_none() {
+    sanitize_environment(&mut cmd);
+    // A terminal is a UTF-8 terminal. `LANG=C`/`C.UTF-8` are what a launcher
+    // that never set a locale leaves behind; C.UTF-8 is also not a locale
+    // macOS resolves, so text programs silently drop to ASCII.
+    let lang = std::env::var("LANG").unwrap_or_default();
+    if matches!(lang.as_str(), "" | "C" | "POSIX" | "C.UTF-8") {
         cmd.env("LANG", "en_US.UTF-8");
     }
 
@@ -257,6 +424,7 @@ fn spawn_session(
             match reader.read(&mut buffer) {
                 Ok(0) => break,
                 Ok(count) => {
+                    trace_bytes("out", &buffer[..count]);
                     // After an idle gap, record that output arrived; this makes a
                     // "frozen screen" distinguishable from "the shell printed
                     // nothing" in the log.
@@ -537,6 +705,7 @@ pub fn write(bytes: &[u8]) {
     let Some(session) = active_session() else {
         return;
     };
+    trace_bytes("in", bytes);
     if let Ok(mut writer) = session.writer.lock() {
         let _ = writer.write_all(bytes);
         let _ = writer.flush();
@@ -794,6 +963,19 @@ pub fn bracketed_paste() -> bool {
         .unwrap_or(false)
 }
 
+/// Test seam (`type=` in `test.conf`): write text through the same PTY path as
+/// pasting it and pressing Return, so the whole shell → grid → screen chain can
+/// be exercised without a human at the keyboard.
+pub fn test_type(text: &str) {
+    eprintln!("[test] typing {text:?}");
+    if bracketed_paste() {
+        write(format!("\x1b[200~{text}\x1b[201~").as_bytes());
+    } else {
+        write(text.as_bytes());
+    }
+    write(b"\r");
+}
+
 pub fn app_cursor_keys() -> bool {
     use alacritty_terminal::term::TermMode;
     active_session()
@@ -844,8 +1026,14 @@ pub fn snapshot(rows: usize) -> Snapshot {
     let Ok(terminal) = session.terminal.lock() else {
         return Snapshot::empty();
     };
+    snapshot_of(&terminal.term, rows)
+}
 
-    let content = terminal.term.renderable_content();
+/// The snapshot the view paints for one grid. Split out of [`snapshot`] so a
+/// test can push a real session's bytes through the *same* mapping the screen
+/// uses (viewport offset, wide-glyph runs, inverse, cursor) without an app.
+fn snapshot_of(term: &Term<Proxy>, rows: usize) -> Snapshot {
+    let content = term.renderable_content();
     // Rows are relative to the current scrollback offset; history lines are
     // negative, so shift by the offset before mapping to a viewport row.
     let offset = content.display_offset as i32;
@@ -1057,5 +1245,98 @@ mod tests {
     fn empty_query_matches_nothing() {
         let term = term_with("anything\r\n");
         assert!(search_in(&term, "").is_empty());
+    }
+
+    fn replay(term: Term<Proxy>) -> Vec<String> {
+        let bytes = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/vela-session.bin"
+        ))
+        .expect("vela session fixture");
+        let mut term = term;
+        let mut parser: Processor = Processor::new();
+        parser.advance(&mut term, &bytes);
+        // The view paints `snapshot(rows)`, so assert on exactly that.
+        let snapshot = snapshot_of(&term, 20);
+        rows_from_snapshot(&snapshot)
+    }
+
+    fn rows_from_snapshot(snapshot: &Snapshot) -> Vec<String> {
+        let mut rows: Vec<String> = vec![String::new(); 20];
+        for run in &snapshot.runs {
+            let row = &mut rows[run.row];
+            while row.chars().count() < run.col {
+                row.push(' ');
+            }
+            row.push_str(&run.text);
+        }
+        rows
+    }
+
+    fn fixture_term() -> Term<Proxy> {
+        let writer = Arc::new(Mutex::new(
+            Box::new(std::io::sink()) as Box<dyn Write + Send>
+        ));
+        let size = Arc::new(Mutex::new((63_u16, 20_u16)));
+        Term::new(
+            TermConfig {
+                scrolling_history: 100,
+                ..TermConfig::default()
+            },
+            &Dims { cols: 63, rows: 20 },
+            Proxy { writer, size },
+        )
+    }
+
+    /// A real pasted command, its Return, and the shell's answer, captured from
+    /// zsh 63 columns wide — the panel's own shape. The screen the user sees must
+    /// contain the command's output; if it does not, the terminal looks broken
+    /// while the shell is fine.
+    #[test]
+    fn command_output_reaches_the_screen() {
+        let rows = replay(fixture_term());
+        let screen = rows.join("\n");
+        for expected in [
+            "Building Vela…",
+            "   Compiling vela-ui v0.1.0 (crates/vela-ui)",
+            "    Finished dev profile in 2.58s",
+        ] {
+            assert!(
+                screen.contains(expected),
+                "painted grid is missing {expected:?}:\n{screen}"
+            );
+        }
+        assert_eq!(
+            screen.matches("Finished dev profile").count(),
+            1,
+            "output must be painted once:\n{screen}"
+        );
+    }
+
+    /// zsh repaints the accepted line (clearing the bracketed-paste highlight)
+    /// and leaves the cursor at a fresh prompt. If that repaint does not land,
+    /// the pasted text stays dark-on-light and the shell looks stuck.
+    #[test]
+    fn accepted_paste_is_repainted_and_cursor_follows() {
+        let mut term = fixture_term();
+        let bytes = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/vela-session.bin"
+        ))
+        .expect("vela session fixture");
+        let mut parser: Processor = Processor::new();
+        parser.advance(&mut term, &bytes);
+        let snapshot = snapshot_of(&term, 20);
+        let inverse_visible = snapshot
+            .backgrounds
+            .iter()
+            .any(|(_, _, rgb)| *rgb == (0xc7, 0xc7, 0xc7));
+        assert!(
+            !inverse_visible,
+            "the pasted line is still drawn in inverse video: the accept repaint was lost"
+        );
+        let (row, col) = snapshot.cursor.expect("cursor must be on screen");
+        assert!(row > 0, "cursor should sit below the submitted command");
+        assert_eq!(col, 29, "cursor belongs right after the prompt");
     }
 }

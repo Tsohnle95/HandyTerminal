@@ -216,6 +216,31 @@ on mid-gesture (scrolls in password fields must not be swallowed).
 
 ## Current state
 
+- 2026-12-03: **frozen-screen class fixed.** The 1 Hz repaint net and the
+  wheel-over-panel scroll path never ran: both read `panel::is_shown()` /
+  `contains_point()` / `main_screen_height()`, which went through the
+  main-thread `PANEL` thread-local. From the refresh thread and the gesture tap
+  that always answered "no panel", so a dropped repaint left the panel showing
+  an old frame indefinitely while the shell was healthy. Panel state is now
+  published in `SHOWN`/`FRAME`/`MAIN_HEIGHT` (atomics + mutex), and `show()`
+  trusts the window rather than its own `shown` flag (an ordered-out window is
+  re-shown instead of no-opping forever). Verified: `[draw] repaint after 1.0s
+  idle` now appears once a second while the panel is open, and
+  `panel::tests::panel_state_is_readable_off_the_main_thread` pins it.
+- 2026-12-03: **shells no longer inherit the launcher.** A dump of the running
+  app's environment showed it had been started from a dev-tool shell, so every
+  shell saw `TERM=dumb`, `ELECTRON_RUN_AS_NODE=1`, `NO_COLOR`, `PAGER=cat`,
+  `__CFBundleIdentifier=com.deepseek.dsh` and `DSH_*`. `spawn_session` now
+  scrubs those (and normalises `LANG` off `C`/`C.UTF-8`); the captured shell
+  environment confirms it.
+- 2026-12-03: **diagnostics + tests.** `HT_TRACE=<path>` records every PTY
+  write/read and the painted grid (idle-gap logs cannot separate "shell printed
+  nothing" from "app never painted"). New unit tests replay a captured zsh
+  session (`app/tests/fixtures/vela-session.bin`) through the same
+  `snapshot_of` the view uses and pin "pasted command output reaches the screen,
+  the paste highlight is repainted, the cursor sits at the prompt". Test bundles
+  get a distinct bundle id (`HT_BUNDLE_ID`) and `HT_TEST_SECOND_INSTANCE=1`, and
+  `type=<text>@<s>` drives the PTY without a keyboard — 14 tests pass.
 - 2026-11-21: M2 core done. `--exec`/`test.conf` drove a scripted shell; a
   synthesized hotkey plus typed text executed commands and rendered output
   (colours, prompt, cursor). Footprint 18 MB, peak 43 MB.

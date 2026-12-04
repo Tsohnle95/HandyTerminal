@@ -75,12 +75,21 @@ environment variables `HT_FONT`, `HT_FONT_SIZE`, `HT_PADDING`, `HT_HEIGHT`,
 `HT_OPACITY`, `HT_SCROLLBACK` override the file). Keys: `font`, `font_size`,
 `padding`, `height` (fraction), `opacity`, `scrollback`.
 
-Text is drawn with CoreText from the system monospaced font (SF Mono) at 12 pt
-with 15% extra leading (Terminal-style), and the ANSI palette follows Apple
-Terminal's default (muted), which keeps red/colored output from looking bold;
-cell width comes from the font's `M` advance and cell height from its
-ascender/descender/leading, so any monospaced face keeps the grid aligned. The
-face and size can be set in `~/.config/handy-terminal/config`:
+Text is drawn with CoreText from the system monospaced font (SF Mono) at 12 pt,
+and the ANSI palette follows Apple Terminal's default (muted), which keeps
+red/colored output from looking bold. Grid metrics are *terminal* metrics, not
+text-view metrics: cell height is the font's own ascender-to-descender box
+(plus its leading) rounded up to a whole pixel — no extra leading, so dense
+output keeps the row rhythm of Terminal.app instead of drifting apart like a
+text editor — and cell width is the font's `M` advance, so any monospaced face
+keeps the grid aligned. Glyphs are centered in the cell, every column edge,
+row origin, run origin, cursor and selection edge is snapped to a whole device
+pixel, and the drawing context uses plain antialiasing with font smoothing
+(stem darkening) and subpixel glyph origins off. Those rasterization settings
+are what keep 12 pt text crisp and uniformly weighted; enabling smoothing or
+subpixel origins makes every stem slightly fatter and softer than the same
+font in Terminal.app. The face and size can be set in
+`~/.config/handy-terminal/config`:
 
 ```ini
 font = Menlo
@@ -184,7 +193,20 @@ opencode, bun, …) are present exactly as in Terminal/iTerm. A login-only shell
 `HOME`/`SHELL` are passed explicitly because launchd's environment is minimal. ⌘W sends `SIGHUP` to that tab's
 shell group, removes only that session, and moves the active index; a shell that
 exits on its own is retired the same way. Closing the last tab hides the panel
-and the next open spawns a fresh shell. Tab labels show the number and the
+and the next open spawns a fresh shell.
+
+The shell inherits the *session*, not the launcher. HandyTerminal is often
+started from another tool's shell (a login item is clean, `open -a` from a shell
+is not), so `spawn_session` forces `TERM`/`COLORTERM`/`TERM_PROGRAM`, normalises
+`LANG` off `C`/`C.UTF-8` to `en_US.UTF-8`, and removes the variables that
+describe the launching context (`DSH_*`, `ELECTRON_RUN_AS_NODE`,
+`COMMAND_MODE`, `NO_COLOR`, `PAGER`, `GIT_PAGER`, `__CFBundleIdentifier`, `_`,
+`MallocNanoZone`). Identity (`HOME`, `USER`, `LOGNAME`, `SHELL`), `PATH`,
+`TMPDIR`, `SSH_AUTH_SOCK` and a real locale still pass through, which is what a
+terminal hands its shell. Without the scrub, a build started in the panel could
+see `TERM=dumb`, `NO_COLOR`, `ELECTRON_RUN_AS_NODE=1` or another app's bundle id
+and behave differently from the same build in Terminal.app — which looks exactly
+like a broken terminal. Tab labels show the number and the
 shell's working directory (`~` shortened, long paths tail-ellipsized), read with
 `proc_pidinfo` and cached for 300 ms.
 
@@ -227,24 +249,44 @@ While the panel is open the visible grid is also refreshed once per second, so a
 lost repaint request (for example around a system wake) can leave the screen
 stale for at most a moment rather than indefinitely.
 
+That net only works if the tick can *see* the panel. The panel itself lives in a
+main-thread `thread_local`, so the tick (and the gesture tap, which also asks
+whether the pointer is over the open panel) used to read "no panel" every second
+and do nothing: a dropped repaint left the screen frozen at its last frame until
+the user hid and re-showed the panel or switched to another terminal. Panel state
+those threads need (`is_shown`, `contains_point`, `main_screen_height`) is
+therefore published through `SHOWN`/`FRAME`/`MAIN_HEIGHT`.
+
 The log records two things that separate "the shell printed nothing" from "the
 screen was not repainting": `[pty] output after … (N bytes, head=…)` when a read
 resumes after an idle gap (the head identifies the text, e.g. the script's
 `Building …` line), and `[draw] repaint after …` when the view paints after an
-idle gap. If a future freeze is reported, check those lines before suspecting the
-shell.
+idle gap. Set `HT_TRACE=<path>` for the byte-level version (see Diagnostics)
+before suspecting the shell.
 
 ## Diagnostics
 
 - Log: `~/Library/Logs/HandyTerminal.log` (stderr redirected at startup;
   `[app]`, `[gesture]`, `[term]`, `[tabs]` lines).
+- `HT_TRACE=<path>`: appends one line per PTY write (`in`), per PTY read (`out`,
+  escaped, truncated) and per painted grid (`grid`, the active screen row by
+  row, once a second while the panel is open). The idle-gap log line above
+  cannot tell "the shell printed nothing" from "the app read it and never
+  painted it"; this can, in order. Off unless the variable is set.
 - `--selftest`: opens and closes the panel, prints `debug_state` (shown/visible/
   key/active/front pid/frame) and exits.
 - `--demo`: shows the panel for six seconds.
 - Test hooks: a `Contents/Resources/test.conf` in a **test bundle** can set
   `panel_test`, `tabs_test`, `close_test`, `dead_test`, `cwd_test`, `motion_test`,
-  `gesture_test`, `duration_ms`, `log`, and `exec`. These are diagnostics only;
-  do not ship a bundle containing `test.conf`.
+  `gesture_test`, `duration_ms`, `log`, and `exec`. `type=<text>@<seconds>`
+  writes `<text>` through the same PTY path as ⌘V followed by Return, so the
+  shell → grid → screen chain can be exercised without a keyboard. These are
+  diagnostics only; do not ship a bundle containing `test.conf`.
+- Test bundle identity: `HT_BUNDLE_ID=com.tssohnle.handyterminal.test sh
+  app/scripts/bundle.sh` builds a bundle LaunchServices can tell apart from the
+  installed copy, and `HT_TEST_SECOND_INSTANCE=1` lets it run alongside it (its
+  `no_gesture=1` means it owns no event tap, so the two cannot fight). This is
+  the supported way to test without killing the user's terminal.
 
 ## Troubleshooting
 

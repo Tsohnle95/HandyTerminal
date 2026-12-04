@@ -8,6 +8,8 @@
 use std::cell::RefCell;
 use std::ffi::c_void;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Mutex;
 
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
@@ -209,6 +211,34 @@ pub fn set_duration(duration: f64) {
 thread_local! {
     static PANEL: RefCell<Option<Rc<RefCell<Panel>>>> = const { RefCell::new(None) };
     static STATUS_ITEM: RefCell<Option<Retained<NSStatusItem>>> = const { RefCell::new(None) };
+}
+
+// Panel state that *other threads* read. `PANEL` above is a main-thread
+// thread-local, so reaching `shown`/`frame` through it returned "no panel" from
+// the 1 Hz refresh thread and from the gesture tap: the repaint net and the
+// wheel-over-panel scroll path were silently dead. Publish what outsiders need
+// through atomics/a mutex instead.
+static SHOWN: AtomicBool = AtomicBool::new(false);
+static FRAME: Mutex<[f64; 4]> = Mutex::new([0.0; 4]);
+static MAIN_HEIGHT: AtomicU64 = AtomicU64::new(0);
+
+fn publish_shown(shown: bool) {
+    SHOWN.store(shown, Ordering::Relaxed);
+}
+
+fn publish_frame(frame: NSRect) {
+    if let Ok(mut slot) = FRAME.lock() {
+        *slot = [
+            frame.origin.x,
+            frame.origin.y,
+            frame.size.width,
+            frame.size.height,
+        ];
+    }
+}
+
+fn publish_main_height(height: f64) {
+    MAIN_HEIGHT.store(height.to_bits(), Ordering::Relaxed);
 }
 
 impl Panel {
@@ -428,7 +458,18 @@ impl Panel {
             });
         }
         if self.shown {
-            return;
+            // Trust the window, not the flag. The system can order the window
+            // out behind our back (display sleep or unplug, a Space change);
+            // `shown` would then keep every later show a no-op and the panel
+            // would be invisible until the user hid it first. A panel the app
+            // thinks is open but that is not on screen is unrecoverable by the
+            // gesture, so re-show it instead of returning.
+            let visible: objc2::runtime::Bool = unsafe { msg_send![&*self.window, isVisible] };
+            if visible.as_bool() {
+                return;
+            }
+            self.shown = false;
+            publish_shown(false);
         }
         self.window.setFrame_display(shown, false);
         // The last tab may have been closed while hidden; make sure there is a
@@ -445,6 +486,9 @@ impl Panel {
         }
         self.window.setIgnoresMouseEvents(false);
         self.shown = true;
+        publish_shown(true);
+        publish_frame(shown);
+        publish_main_height(screen.frame().size.height);
         // The mask lives in the container layer, whose height is the window
         // height. Re-anchor it for the screen we are opening on: a stale
         // position from the install-time screen leaves the bottom rows masked
@@ -468,6 +512,7 @@ impl Panel {
             return;
         }
         self.shown = false;
+        publish_shown(false);
         self.window.setIgnoresMouseEvents(true);
         animate_mask(&self.mask, self.shown_rect.size.height, 0.0, self.duration);
         after(self.duration + 0.05, move || {
@@ -655,37 +700,42 @@ pub fn toggle_from_hotkey() {
 }
 
 /// Height of the main screen, used to convert CG event coordinates (top-left)
-/// into AppKit coordinates (bottom-left).
+/// into AppKit coordinates (bottom-left). Readable from any thread; the value
+/// is published on the main thread and never changes under normal use.
 pub fn main_screen_height() -> f64 {
-    MainThreadMarker::new()
-        .and_then(|mtm| NSScreen::mainScreen(mtm))
-        .map(|screen| screen.frame().size.height)
-        .unwrap_or(0.0)
+    let cached = f64::from_bits(MAIN_HEIGHT.load(Ordering::Relaxed));
+    if cached > 0.0 {
+        return cached;
+    }
+    match MainThreadMarker::new() {
+        Some(mtm) => {
+            let height = NSScreen::mainScreen(mtm)
+                .map(|screen| screen.frame().size.height)
+                .unwrap_or(0.0);
+            publish_main_height(height);
+            height
+        }
+        None => 0.0,
+    }
 }
 
+/// Whether the panel is open. Safe to call from any thread (the refresh tick
+/// and the gesture tap both do).
 pub fn is_shown() -> bool {
-    PANEL.with(|slot| {
-        slot.borrow()
-            .as_ref()
-            .map(|panel| panel.borrow().shown)
-            .unwrap_or(false)
-    })
+    SHOWN.load(Ordering::Relaxed)
 }
 
-/// AppKit screen coordinates.
+/// Whether an AppKit screen point is inside the open panel. Called from the
+/// gesture tap thread, so it must not touch main-thread state.
 pub fn contains_point(x: f64, y: f64) -> bool {
-    PANEL.with(|slot| {
-        slot.borrow()
-            .as_ref()
-            .map(|panel| {
-                let frame = panel.borrow().window.frame();
-                x >= frame.origin.x
-                    && x < frame.origin.x + frame.size.width
-                    && y >= frame.origin.y
-                    && y < frame.origin.y + frame.size.height
-            })
-            .unwrap_or(false)
-    })
+    if !is_shown() {
+        return false;
+    }
+    let Ok(frame) = FRAME.lock() else {
+        return false;
+    };
+    let [origin_x, origin_y, width, height] = *frame;
+    x >= origin_x && x < origin_x + width && y >= origin_y && y < origin_y + height
 }
 
 pub fn debug_state_pair() -> (f64, f64) {
@@ -737,4 +787,34 @@ pub fn after(delay: f64, f: impl FnOnce() + Send + 'static) {
     DispatchQueue::main()
         .after(when, f)
         .expect("main queue accepts delayed blocks");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The refresh tick (1 Hz repaint net) and the gesture tap live on their own
+    /// threads. They must see the panel's state; reading it out of the
+    /// main-thread `PANEL` thread-local always said "no panel", which silently
+    /// disabled the repaint net and wheel-over-panel scrolling.
+    #[test]
+    fn panel_state_is_readable_off_the_main_thread() {
+        publish_shown(false);
+        assert!(!is_shown());
+        publish_shown(true);
+        let seen = std::thread::spawn(is_shown).join().expect("thread");
+        assert!(seen, "other threads must see that the panel is open");
+
+        publish_frame(NSRect::new(
+            NSPoint::new(0.0, 672.0),
+            NSSize::new(1920.0, 408.0),
+        ));
+        assert!(contains_point(10.0, 700.0));
+        assert!(!contains_point(10.0, 100.0));
+        publish_shown(false);
+        assert!(
+            !contains_point(10.0, 700.0),
+            "a hidden panel must not swallow wheel events"
+        );
+    }
 }

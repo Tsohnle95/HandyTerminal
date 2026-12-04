@@ -24,6 +24,9 @@ pub struct Metrics {
     pub font: Retained<NSFont>,
     pub cell_w: f64,
     pub cell_h: f64,
+    /// The font's own line box (ascender to descender plus leading), used to
+    /// center the glyphs inside a cell that was rounded up to a whole pixel.
+    pub font_h: f64,
 }
 
 define_class!(
@@ -367,6 +370,7 @@ fn start_refresh_timer() {
     std::thread::spawn(|| loop {
         std::thread::sleep(std::time::Duration::from_secs(1));
         if crate::panel::is_shown() {
+            crate::term::trace_screen();
             crate::panel::after(0.0, request_redraw);
         }
     });
@@ -440,12 +444,16 @@ fn cursor_rect(view: &HTermView) -> Option<NSRect> {
     );
     let snapshot = crate::term::snapshot(rows as usize);
     let (row, col) = snapshot.cursor?;
+    let scale = device_scale(view);
+    let top = snap(
+        content_top() + TAB_BAR_H + row as f64 * metrics.cell_h,
+        scale,
+    );
+    let left = snap(pad_x() + col as f64 * metrics.cell_w, scale);
+    let right = snap(pad_x() + (col + 1) as f64 * metrics.cell_w, scale);
     Some(NSRect::new(
-        NSPoint::new(
-            pad_x() + col as f64 * metrics.cell_w,
-            content_top() + TAB_BAR_H + row as f64 * metrics.cell_h,
-        ),
-        NSSize::new(metrics.cell_w, metrics.cell_h),
+        NSPoint::new(left, top),
+        NSSize::new(right - left, metrics.cell_h),
     ))
 }
 
@@ -455,6 +463,7 @@ fn metrics() -> Option<Metrics> {
             font: m.font.clone(),
             cell_w: m.cell_w,
             cell_h: m.cell_h,
+            font_h: m.font_h,
         })
     })
 }
@@ -505,16 +514,33 @@ fn measure() -> Metrics {
     let probe = NSString::from_str("M");
     let font_key = unsafe { NSFontAttributeName };
     let attrs = NSDictionary::from_slices(&[font_key], &[as_any(&*font)]);
-    let size = unsafe { probe.sizeWithAttributes(Some(&attrs)) };
+    let advance = unsafe { probe.sizeWithAttributes(Some(&attrs)) };
 
-    // Terminal-style line spacing: a little air between rows keeps dense
-    // output (git status, logs) readable instead of cramped.
-    let line_height = (font.ascender() - font.descender() + font.leading()) * 1.15;
+    // Native terminal metrics: one font box per cell (ascender to descender
+    // plus leading), rounded up to a whole pixel so every baseline lands on
+    // the raster grid. No extra leading: inflating the line pitch is what
+    // makes dense output read as a text editor instead of a terminal.
+    let font_h = font.ascender() - font.descender() + font.leading();
     Metrics {
         font,
-        cell_w: size.width.max(1.0),
-        cell_h: line_height.max(size.height).ceil(),
+        cell_w: advance.width.max(1.0),
+        cell_h: font_h.ceil().max(1.0),
+        font_h,
     }
+}
+
+/// Device pixels per point for the display the panel is on.
+fn device_scale(view: &HTermView) -> f64 {
+    view.window()
+        .map(|window| window.backingScaleFactor())
+        .filter(|scale| *scale > 0.0)
+        .unwrap_or(1.0)
+}
+
+/// Snap a coordinate to a whole device pixel. A terminal's grid is pixel
+/// exact; fractional origins are what smear every stem into a grey halo.
+fn snap(value: f64, scale: f64) -> f64 {
+    (value * scale).round() / scale
 }
 
 fn draw(view: &HTermView) {
@@ -529,22 +555,42 @@ fn draw(view: &HTermView) {
     });
     let bounds = view.bounds();
     let Some(metrics) = metrics() else { return };
+    let scale = device_scale(view);
 
     NSColor::colorWithSRGBRed_green_blue_alpha(0.04, 0.05, 0.07, crate::config::get().opacity)
         .setFill();
     NSBezierPath::fillRect(bounds);
 
-    // Keep glyph weight from blooming: smooth/antialias text explicitly, the
-    // way a normal terminal does on a dark translucent background.
+    // Rasterize like a native terminal, not like a text view: antialias, but
+    // no font smoothing (stem darkening makes 12 pt text look heavy and soft)
+    // and no subpixel glyph origins (they smear each stem across two pixels).
+    // Glyph origins land on whole device pixels so the grid stays crisp.
     if let Some(context) = NSGraphicsContext::currentContext() {
         let cg = context.CGContext();
-        objc2_core_graphics::CGContext::set_should_smooth_fonts(Some(&cg), true);
-        objc2_core_graphics::CGContext::set_allows_font_smoothing(Some(&cg), true);
         objc2_core_graphics::CGContext::set_should_antialias(Some(&cg), true);
+        objc2_core_graphics::CGContext::set_should_smooth_fonts(Some(&cg), false);
+        objc2_core_graphics::CGContext::set_allows_font_smoothing(Some(&cg), false);
+        objc2_core_graphics::CGContext::set_should_subpixel_position_fonts(Some(&cg), false);
+        objc2_core_graphics::CGContext::set_should_subpixel_quantize_fonts(Some(&cg), false);
     }
 
     let top = content_top();
-    draw_tab_bar(&metrics, top);
+    draw_tab_bar(&metrics, top, scale);
+
+    // One pixel grid for text, backgrounds, cursor and selection: every cell
+    // edge and every run origin is snapped, so a run of text cannot sit half
+    // a pixel off its own cell.
+    let row_y = |row: usize| snap(top + TAB_BAR_H + row as f64 * metrics.cell_h, scale);
+    let col_x = |col: usize| snap(pad_x() + col as f64 * metrics.cell_w, scale);
+    let cell_rect = |col: usize, row: usize, span: usize| {
+        NSRect::new(
+            NSPoint::new(col_x(col), row_y(row)),
+            NSSize::new(col_x(col + span) - col_x(col), metrics.cell_h),
+        )
+    };
+    // Baselines sit on the pixel grid too; the leftover sub-point of a
+    // rounded-up cell is split above and below the font box.
+    let text_y = |row: usize| snap(row_y(row) + (metrics.cell_h - metrics.font_h) * 0.5, scale);
 
     if let Some((query, count, current)) = SEARCH.with(|slot| {
         slot.borrow()
@@ -559,15 +605,18 @@ fn draw(view: &HTermView) {
             format!("Find: {query}   {}/{}", current + 1, count)
         };
         let width = label.chars().count() as f64 * metrics.cell_w + 16.0;
-        let x = (bounds.size.width - pad_x() - width).max(pad_x());
+        let x = snap((bounds.size.width - pad_x() - width).max(pad_x()), scale);
         rgb_color((0x12, 0x14, 0x18), 0.92).setFill();
         NSBezierPath::fillRect(NSRect::new(
             NSPoint::new(x, top + 2.0),
-            NSSize::new(width, TAB_BAR_H - 4.0),
+            NSSize::new(snap(x + width, scale) - x, TAB_BAR_H - 4.0),
         ));
         draw_text(
             &label,
-            NSPoint::new(x + 8.0, top + 6.0),
+            NSPoint::new(
+                x + 8.0,
+                snap(top + (TAB_BAR_H - metrics.font_h) * 0.5, scale),
+            ),
             &metrics.font,
             &rgb_color((0xf4, 0xf6, 0xf9), 1.0),
             false,
@@ -581,15 +630,8 @@ fn draw(view: &HTermView) {
     let snapshot = crate::term::snapshot(rows as usize);
 
     for (row, col, rgb) in &snapshot.backgrounds {
-        let rect = NSRect::new(
-            NSPoint::new(
-                pad_x() + *col as f64 * metrics.cell_w,
-                top + TAB_BAR_H + *row as f64 * metrics.cell_h,
-            ),
-            NSSize::new(metrics.cell_w, metrics.cell_h),
-        );
         rgb_color(*rgb, 0.85).setFill();
-        NSBezierPath::fillRect(rect);
+        NSBezierPath::fillRect(cell_rect(*col, *row, 1));
     }
 
     if let Some(selection) = SELECTION.with(|slot| *slot.borrow()) {
@@ -611,13 +653,7 @@ fn draw(view: &HTermView) {
             if b < a {
                 continue;
             }
-            let rect = NSRect::new(
-                NSPoint::new(
-                    pad_x() + a as f64 * metrics.cell_w,
-                    top + TAB_BAR_H + row as f64 * metrics.cell_h,
-                ),
-                NSSize::new((b - a + 1) as f64 * metrics.cell_w, metrics.cell_h),
-            );
+            let rect = cell_rect(a, row, b - a + 1);
             NSColor::selectedTextBackgroundColor()
                 .colorWithAlphaComponent(0.3)
                 .setFill();
@@ -637,16 +673,7 @@ fn draw(view: &HTermView) {
                 continue;
             }
             let active = index == current;
-            let rect = NSRect::new(
-                NSPoint::new(
-                    pad_x() + *start as f64 * metrics.cell_w,
-                    top + TAB_BAR_H + row as f64 * metrics.cell_h,
-                ),
-                NSSize::new(
-                    end.saturating_sub(*start) as f64 * metrics.cell_w,
-                    metrics.cell_h,
-                ),
-            );
+            let rect = cell_rect(*start, row as usize, end.saturating_sub(*start));
             rgb_color(
                 if active {
                     (0xff, 0xc8, 0x4a)
@@ -675,10 +702,7 @@ fn draw(view: &HTermView) {
         }
         draw_text(
             &run.text,
-            NSPoint::new(
-                pad_x() + run.col as f64 * metrics.cell_w,
-                top + TAB_BAR_H + run.row as f64 * metrics.cell_h,
-            ),
+            NSPoint::new(col_x(run.col), text_y(run.row)),
             &font,
             &color,
             run.underline,
@@ -687,13 +711,7 @@ fn draw(view: &HTermView) {
     }
 
     if let Some((row, col)) = snapshot.cursor {
-        let rect = NSRect::new(
-            NSPoint::new(
-                pad_x() + col as f64 * metrics.cell_w,
-                top + TAB_BAR_H + row as f64 * metrics.cell_h,
-            ),
-            NSSize::new(metrics.cell_w, metrics.cell_h),
-        );
+        let rect = cell_rect(col, row, 1);
         rgb_color((0xe6, 0xe6, 0xe6), 0.35).setFill();
         NSBezierPath::fillRect(rect);
 
@@ -701,15 +719,18 @@ fn draw(view: &HTermView) {
         // about it until the IME commits.
         if let Some((text, _)) = MARKED.with(|slot| slot.borrow().clone()) {
             if !text.is_empty() {
-                let width = text.chars().count() as f64 * metrics.cell_w;
+                let width = col_x(col + text.chars().count()) - col_x(col);
                 rgb_color((0x8a, 0xb4, 0xf8), 0.9).setFill();
                 NSBezierPath::fillRect(NSRect::new(
-                    NSPoint::new(rect.origin.x, rect.origin.y + metrics.cell_h - 1.0),
+                    NSPoint::new(
+                        rect.origin.x,
+                        snap(rect.origin.y + metrics.cell_h - 1.0, scale),
+                    ),
                     NSSize::new(width, 1.0),
                 ));
                 draw_text(
                     &text,
-                    rect.origin,
+                    NSPoint::new(rect.origin.x, text_y(row)),
                     &metrics.font,
                     &rgb_color((0xe6, 0xe6, 0xe6), 1.0),
                     false,
@@ -722,7 +743,7 @@ fn draw(view: &HTermView) {
 
 unsafe impl NSTextInputClient for HTermView {}
 
-fn draw_tab_bar(metrics: &Metrics, top: f64) {
+fn draw_tab_bar(metrics: &Metrics, top: f64, scale: f64) {
     let count = crate::term::tab_count();
     if count == 0 {
         return;
@@ -730,7 +751,8 @@ fn draw_tab_bar(metrics: &Metrics, top: f64) {
     let active = crate::term::active_index();
 
     // Plain text only: "1  ~/code" per tab, active bright, others dim.
-    let mut x = pad_x();
+    let mut x = snap(pad_x(), scale);
+    let y = snap(top + (TAB_BAR_H - metrics.font_h) * 0.5, scale);
     for index in 0..count.min(9) {
         let label = tab_label(index);
         let color = if index == active {
@@ -740,13 +762,14 @@ fn draw_tab_bar(metrics: &Metrics, top: f64) {
         };
         draw_text(
             &label,
-            NSPoint::new(x, top + 5.0),
+            NSPoint::new(x, y),
             &metrics.font,
             &color,
             false,
             false,
         );
-        x += label.chars().count() as f64 * metrics.cell_w + 16.0;
+        x += snap(label.chars().count() as f64 * metrics.cell_w + 16.0, scale);
+        x = snap(x, scale);
     }
 }
 
