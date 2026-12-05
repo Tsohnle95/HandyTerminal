@@ -511,6 +511,7 @@ impl Panel {
         if !self.shown {
             return;
         }
+        crate::view::dismiss_search();
         self.shown = false;
         publish_shown(false);
         self.window.setIgnoresMouseEvents(true);

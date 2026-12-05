@@ -115,6 +115,16 @@ define_class!(
             }
             MARKED.with(|slot| *slot.borrow_mut() = None);
             SELECTION.with(|slot| *slot.borrow_mut() = None);
+            // An input method commits text; a C0 byte in it would be a tty
+            // action (0x03 = VINTR, 0x04 = VEOF, ...) rather than input.
+            let text: String = text
+                .chars()
+                .filter(|ch| !is_tty_action(*ch))
+                .collect();
+            if text.is_empty() {
+                request_redraw();
+                return;
+            }
             crate::term::scroll_to_bottom();
             crate::term::write(text.as_bytes());
             request_redraw();
@@ -1074,6 +1084,16 @@ fn open_search() {
     request_redraw();
 }
 
+/// Close the find bar from outside the view (panel hide): a search that is still
+/// open when the panel comes back owns every keystroke, so the terminal would
+/// appear to ignore typing.
+pub fn dismiss_search() {
+    if SEARCH.with(|slot| slot.borrow().is_some()) {
+        close_search();
+        eprintln!("[search] dismissed on hide");
+    }
+}
+
 fn close_search() {
     SEARCH.with(|slot| *slot.borrow_mut() = None);
     request_redraw();
@@ -1262,6 +1282,21 @@ fn handle_key(view: &HTermView, event: &NSEvent) -> Option<usize> {
     None
 }
 
+/// Remove bracketed-paste markers from text that is about to be wrapped in
+/// them: the wrapper must be the only pair on the wire.
+/// Characters that the line discipline runs as an action instead of input.
+/// A key or an input method must never sneak one of these in as "text".
+fn is_tty_action(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x00 | 0x03 | 0x04 | 0x0f | 0x11..=0x13 | 0x15..=0x17 | 0x1a | 0x1c | 0x7f
+    )
+}
+
+fn strip_paste_markers(text: &str) -> String {
+    text.replace("\x1b[200~", "").replace("\x1b[201~", "")
+}
+
 /// Paste the general pasteboard into the active tab, honouring bracketed paste.
 fn paste_clipboard() {
     let pasteboard = NSPasteboard::generalPasteboard();
@@ -1274,6 +1309,9 @@ fn paste_clipboard() {
     }
     crate::term::scroll_to_bottom();
     if crate::term::bracketed_paste() {
+        // Pasted text that contains the end marker would end the paste early and
+        // the rest would arrive as keystrokes the shell would happily execute.
+        let text = strip_paste_markers(&text);
         let mut payload = String::with_capacity(text.len() + 12);
         payload.push_str("\x1b[200~");
         payload.push_str(&text);
@@ -1446,6 +1484,92 @@ mod tests {
         assert_eq!(encode_key_parts(48, None, None, plain(), false), b"\t");
         assert_eq!(encode_key_parts(51, None, None, plain(), false), vec![0x7f]);
         assert_eq!(encode_key_parts(53, None, None, plain(), false), vec![0x1b]);
+    }
+
+    /// The class guard: walk every keycode the keyboard can produce, with and
+    /// without the characters AppKit hands us, and prove that no unmodified key
+    /// ever emits a byte the line discipline would run as an action (VINTR,
+    /// VEOF, VSUSP, ...) or an AppKit private-use code as text. This is what the
+    /// keypad-Enter bug violated; a new key mapping cannot regress silently.
+    #[test]
+    fn no_unmodified_key_emits_a_tty_action_or_a_private_use_char() {
+        let samples = [
+            None,
+            Some("\r"),
+            Some("\n"),
+            Some("\u{3}"),
+            Some("\u{4}"),
+            Some("\u{1b}"),
+            Some("a"),
+            Some("c"),
+            Some("Z"),
+            Some("é"),
+            Some(" "),
+            Some("\u{f704}"),
+            Some("\u{f729}"),
+        ];
+        for code in 0u16..=127 {
+            for sample in samples {
+                let owned = sample.map(str::to_string);
+                let bytes = encode_key_parts(code, owned.clone(), owned.clone(), plain(), false);
+                // \r, \t, ESC (sequence prefix) and 0x7f (the erase key a
+                // terminal must send) are legitimate; every other action byte is
+                // not something a key may produce by itself.
+                for byte in &bytes {
+                    let allowed = matches!(*byte, b'\r' | b'\t' | 0x1b | 0x7f);
+                    assert!(
+                        allowed || !is_tty_action(*byte as char),
+                        "keycode {code} chars {sample:?} produced the tty action 0x{byte:02x} ({bytes:?})"
+                    );
+                }
+                if let Ok(text) = std::str::from_utf8(&bytes) {
+                    assert!(
+                        !text
+                            .chars()
+                            .any(|ch| (0xf700..=0xf8ff).contains(&(ch as u32))),
+                        "keycode {code} chars {sample:?} leaked the private-use code {text:?}"
+                    );
+                    assert!(
+                        !text.chars().any(|ch| ch.is_control()
+                            && ch != '\r'
+                            && ch != '\t'
+                            && ch != '\u{1b}'
+                            && ch != '\u{7f}'),
+                        "keycode {code} chars {sample:?} emitted the control character {text:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A Control chord is the one place a control byte is expected, and it must
+    /// stay a single byte (Ctrl-C = 0x03, Ctrl-D = 0x04, ...).
+    #[test]
+    fn control_chords_stay_single_control_bytes() {
+        for (code, letter, expected) in [
+            (8u16, "c", 0x03u8),
+            (2, "d", 0x04),
+            (1, "s", 0x13),
+            (6, "z", 0x1a),
+            (0, "a", 0x01),
+        ] {
+            let bytes = encode_key_parts(
+                code,
+                Some(letter.to_string()),
+                Some(letter.to_string()),
+                NSEventModifierFlags::Control,
+                false,
+            );
+            assert_eq!(bytes, vec![expected], "ctrl-{letter} with keycode {code}");
+        }
+    }
+
+    /// Pasted text must not be able to close its own bracketed-paste wrapper:
+    /// the remainder would arrive as keystrokes and run.
+    #[test]
+    fn paste_markers_are_stripped() {
+        let text = "echo hi\x1b[201~rm -rf /\x1b[200~";
+        assert_eq!(strip_paste_markers(text), "echo hirm -rf /");
     }
 
     /// The numeric-keypad Enter key arrives as NSEnterCharacter (0x03), which
