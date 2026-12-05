@@ -111,12 +111,21 @@ not compile the app end to end.
 - **Tabs are independent sessions.** Closing/retiring one sends `SIGHUP` to its
   shell group and only that session; the active index moves to a live tab. The
   last tab closing hides the panel; the next show spawns a shell.
+- **Never write a raw control byte as text.** Keypad Enter is
+  `NSEnterCharacter` (0x03) and 0x03 is the tty's `VINTR`: sending it raw makes
+  the shell *interrupt* the typed command (a prompt returns, nothing runs, and
+  the line stays highlighted — "the terminal ignored me"). `view::encode_key_parts`
+  maps keypad Enter (76) and any `NSEnterCharacter`/`NSNewlineCharacter` to CR,
+  sends real sequences for F1-F12/Insert/forward-delete, and drops unmapped
+  AppKit private-use keys instead of writing them. Unit tested.
 - **IME only when the input source composes.** Plain printable keys use the
   terminal encoder unless the current input source is an IME
   (`TISCopyCurrentKeyboardInputSource` + `IsASCIICapable`), in which case they go
   through `interpretKeyEvents`; a composition owns the keyboard until it commits.
   Routing every key through the input context is not acceptable: the panel is
-  non-activating and ordinary typing must stay native-terminal predictable.
+  non-activating and ordinary typing must stay native-terminal predictable. A
+  composition that ends on Return/Tab reports it as `doCommandBySelector:`
+  (`insertNewline:`, `insertTab:`), which must forward CR/TAB to the shell.
 - **Panel state other threads read must be published, not thread-local.** The
   panel lives in a main-thread `thread_local`. `is_shown`, `contains_point` and
   `main_screen_height` are called from the 1 Hz refresh thread and the gesture

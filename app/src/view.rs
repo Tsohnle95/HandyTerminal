@@ -54,8 +54,23 @@ define_class!(
 
         #[unsafe(method(keyDown:))]
         fn key_down(&self, event: &NSEvent) {
+            let trace = |produced: Option<usize>| {
+                crate::term::trace_key(
+                    event.keyCode(),
+                    event.characters().map(|chars| chars.to_string()).as_deref(),
+                    event
+                        .charactersIgnoringModifiers()
+                        .map(|chars| chars.to_string())
+                        .as_deref(),
+                    event.modifierFlags().bits(),
+                    self.hasMarkedText(),
+                    SEARCH.with(|slot| slot.borrow().is_some()),
+                    produced,
+                );
+            };
             // While the search bar is open it owns plain keys.
             if SEARCH.with(|slot| slot.borrow().is_some()) {
+                trace(None);
                 handle_search_key(self, event);
                 return;
             }
@@ -66,11 +81,13 @@ define_class!(
                     .map(|characters| characters.to_string() == "f")
                     .unwrap_or(false)
             {
+                trace(None);
                 open_search();
                 return;
             }
             // An active composition owns the keyboard until it commits/cancels.
             if self.hasMarkedText() {
+                trace(None);
                 self.interpretKeyEvents(&NSArray::from_slice(&[event]));
                 return;
             }
@@ -79,10 +96,12 @@ define_class!(
             // terminal encoder must stay in charge (the input context is not
             // reliable for a non-activating panel).
             if is_plain_text(event) && input_source_is_ime() {
+                trace(None);
                 self.interpretKeyEvents(&NSArray::from_slice(&[event]));
                 return;
             }
-            handle_key(self, event);
+            let bytes = handle_key(self, event);
+            trace(bytes);
         }
 
         #[unsafe(method(insertText:replacementRange:))]
@@ -102,7 +121,20 @@ define_class!(
         }
 
         #[unsafe(method(doCommandBySelector:))]
-        unsafe fn do_command_by_selector(&self, _selector: Sel) {}
+        unsafe fn do_command_by_selector(&self, selector: Sel) {
+            // While an input method owns the keyboard it reports the Return or
+            // Tab that ended the composition as a command instead of inserting
+            // text. Dropping those made Enter look dead whenever a composition
+            // was active; a terminal always sends the key through.
+            let name = selector.name().to_string_lossy().into_owned();
+            let bytes: &[u8] = match name.as_str() {
+                "insertNewline:" | "insertLineBreak:" | "insertParagraphSeparator:" => b"\r",
+                "insertTab:" => b"\t",
+                _ => return,
+            };
+            crate::term::scroll_to_bottom();
+            crate::term::write(bytes);
+        }
 
         #[unsafe(method(setMarkedText:selectedRange:replacementRange:))]
         unsafe fn set_marked_text(
@@ -544,6 +576,7 @@ fn snap(value: f64, scale: f64) -> f64 {
 }
 
 fn draw(view: &HTermView) {
+    crate::term::trace_draw();
     LAST_DRAW.with(|cell| {
         if let Some(last) = cell.get() {
             let idle = last.elapsed().as_secs_f32();
@@ -1175,35 +1208,37 @@ fn handle_wheel(view: &HTermView, event: &NSEvent) {
     });
 }
 
-fn handle_key(view: &HTermView, event: &NSEvent) {
+/// Returns the number of bytes written to the PTY, or None when the key was a
+/// shortcut (or a modifier chord the panel does not own) and nothing was sent.
+fn handle_key(view: &HTermView, event: &NSEvent) -> Option<usize> {
     let modifiers = event.modifierFlags();
     if modifiers.contains(NSEventModifierFlags::Command) {
         if let Some(chars) = event.charactersIgnoringModifiers() {
             let text = chars.to_string().to_lowercase();
             if text == "t" {
                 open_tab(view);
-                return;
+                return None;
             }
             if text == "w" {
                 close_active_tab(view);
-                return;
+                return None;
             }
             if text == "v" {
                 paste_clipboard();
-                return;
+                return None;
             }
             if text == "c" {
                 copy_selection();
-                return;
+                return None;
             }
             if text == "a" {
                 select_all(view);
-                return;
+                return None;
             }
             if text == "r" {
                 // Recover from a wedged shell without quitting the app.
                 crate::term::restart_tab(crate::term::active_index());
-                return;
+                return None;
             }
             if let Some(digit) = text.chars().next().and_then(|ch| ch.to_digit(10)) {
                 if (1..=9).contains(&digit) {
@@ -1213,7 +1248,7 @@ fn handle_key(view: &HTermView, event: &NSEvent) {
                 }
             }
         }
-        return;
+        return None;
     }
 
     let bytes = encode_key(event, modifiers);
@@ -1222,7 +1257,9 @@ fn handle_key(view: &HTermView, event: &NSEvent) {
         crate::term::scroll_to_bottom();
         SELECTION.with(|slot| *slot.borrow_mut() = None);
         crate::term::write(&bytes);
+        return Some(bytes.len());
     }
+    None
 }
 
 /// Paste the general pasteboard into the active tab, honouring bracketed paste.
@@ -1305,18 +1342,37 @@ fn encode_key_parts(
     app_cursor: bool,
 ) -> Vec<u8> {
     match key_code {
-        36 => return b"\r".to_vec(),                     // Return
-        48 => return b"\t".to_vec(),                     // Tab
-        51 => return vec![0x7f],                         // Delete
-        53 => return vec![0x1b],                         // Escape
+        // Return and the numeric-keypad Enter are the same key to a shell. The
+        // keypad one is essential: AppKit reports it as NSEnterCharacter
+        // (0x03), and 0x03 is the tty's VINTR — sending it raw makes the shell
+        // *interrupt* the line (Ctrl-C) instead of running it, which looks like
+        // "the terminal ignored my command".
+        36 | 76 => return b"\r".to_vec(),  // Return, keypad Enter
+        48 => return b"\t".to_vec(),       // Tab
+        51 => return vec![0x7f],           // Delete
+        53 => return vec![0x1b],           // Escape
+        114 => return b"\x1b[2~".to_vec(), // Insert / Help
+        117 => return b"\x1b[3~".to_vec(), // Forward delete
         115 => return cursor_sequence(b'H', app_cursor), // Home
         119 => return cursor_sequence(b'F', app_cursor), // End
-        116 => return b"\x1b[5~".to_vec(),               // PageUp
-        121 => return b"\x1b[6~".to_vec(),               // PageDown
+        116 => return b"\x1b[5~".to_vec(), // PageUp
+        121 => return b"\x1b[6~".to_vec(), // PageDown
         123 => return cursor_sequence(b'D', app_cursor), // Left
         124 => return cursor_sequence(b'C', app_cursor), // Right
         125 => return cursor_sequence(b'B', app_cursor), // Down
         126 => return cursor_sequence(b'A', app_cursor), // Up
+        122 => return b"\x1bOP".to_vec(),  // F1
+        120 => return b"\x1bOQ".to_vec(),  // F2
+        99 => return b"\x1bOR".to_vec(),   // F3
+        118 => return b"\x1bOS".to_vec(),  // F4
+        96 => return b"\x1b[15~".to_vec(), // F5
+        97 => return b"\x1b[17~".to_vec(), // F6
+        98 => return b"\x1b[18~".to_vec(), // F7
+        100 => return b"\x1b[19~".to_vec(), // F8
+        101 => return b"\x1b[20~".to_vec(), // F9
+        109 => return b"\x1b[21~".to_vec(), // F10
+        103 => return b"\x1b[23~".to_vec(), // F11
+        111 => return b"\x1b[24~".to_vec(), // F12
         _ => {}
     }
 
@@ -1327,6 +1383,27 @@ fn encode_key_parts(
                 if (0x40..=0x5f).contains(&upper) {
                     return vec![(upper & 0x1f) as u8];
                 }
+            }
+        }
+    }
+
+    if !modifiers.contains(NSEventModifierFlags::Control) {
+        if let Some(chars) = characters.as_deref() {
+            // NSEnterCharacter / NSNewlineCharacter: submit keys, which a
+            // terminal always sends as carriage return.
+            if chars == "\u{3}" || chars == "\u{a}" {
+                return b"\r".to_vec();
+            }
+        }
+        // Never write a raw control character or an AppKit private-use
+        // function-key code as text: the tty would run it as a control action
+        // (VINTR, VEOF, ...) or the shell would receive garbage.
+        if let Some(chars) = characters.as_deref() {
+            if chars
+                .chars()
+                .any(|ch| ch.is_control() || (0xF700..=0xF8FF).contains(&(ch as u32)))
+            {
+                return Vec::new();
             }
         }
     }
@@ -1369,6 +1446,79 @@ mod tests {
         assert_eq!(encode_key_parts(48, None, None, plain(), false), b"\t");
         assert_eq!(encode_key_parts(51, None, None, plain(), false), vec![0x7f]);
         assert_eq!(encode_key_parts(53, None, None, plain(), false), vec![0x1b]);
+    }
+
+    /// The numeric-keypad Enter key arrives as NSEnterCharacter (0x03), which
+    /// is VINTR on a tty: one raw byte and the shell throws the command away
+    /// instead of running it.
+    #[test]
+    fn keypad_enter_submits_instead_of_interrupting() {
+        assert_eq!(
+            encode_key_parts(
+                76,
+                Some("\u{3}".into()),
+                Some("\u{3}".into()),
+                plain(),
+                false
+            ),
+            b"\r"
+        );
+        assert_eq!(
+            encode_key_parts(
+                0,
+                Some("\u{3}".into()),
+                Some("\u{3}".into()),
+                plain(),
+                false
+            ),
+            b"\r"
+        );
+        assert_eq!(
+            encode_key_parts(
+                0,
+                Some("\u{a}".into()),
+                Some("\u{a}".into()),
+                plain(),
+                false
+            ),
+            b"\r"
+        );
+        // A real Ctrl-C must still interrupt.
+        assert_eq!(
+            encode_key_parts(
+                8,
+                Some("\u{3}".into()),
+                Some("c".into()),
+                NSEventModifierFlags::Control,
+                false
+            ),
+            vec![0x03]
+        );
+    }
+
+    /// Special keys must send their terminal sequence; an unmapped one must send
+    /// nothing rather than its AppKit private-use character as text.
+    #[test]
+    fn special_keys_encode_and_never_leak_characters() {
+        assert_eq!(encode_key_parts(122, None, None, plain(), false), b"\x1bOP");
+        assert_eq!(
+            encode_key_parts(111, None, None, plain(), false),
+            b"\x1b[24~"
+        );
+        assert_eq!(
+            encode_key_parts(117, None, None, plain(), false),
+            b"\x1b[3~"
+        );
+        assert_eq!(
+            encode_key_parts(
+                0,
+                Some("\u{f704}".into()),
+                Some("\u{f704}".into()),
+                plain(),
+                false
+            ),
+            Vec::<u8>::new()
+        );
     }
 
     #[test]

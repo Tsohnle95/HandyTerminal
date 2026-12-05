@@ -88,6 +88,44 @@ fn trace_line(kind: &str, size: usize, body: &str) {
     }
 }
 
+/// Log a draw with its own timestamp: the gap between a PTY read and the next
+/// paint is the only honest measure of "the screen felt dead".
+pub fn trace_draw() {
+    if trace_enabled() {
+        trace_line("draw", 0, "");
+    }
+}
+
+/// Log one key event as the view received it: key code, characters, modifiers
+/// and what (if anything) it produced. A key that arrives and produces nothing
+/// is the difference between "the shell ignored Return" and "the app ate it".
+pub fn trace_key(
+    key_code: u16,
+    characters: Option<&str>,
+    ignoring: Option<&str>,
+    modifiers: usize,
+    marked: bool,
+    search: bool,
+    produced: Option<usize>,
+) {
+    if !trace_enabled() {
+        return;
+    }
+    let produced = match produced {
+        Some(size) => format!("->{size}b"),
+        None => "->none".to_string(),
+    };
+    trace_line(
+        "key",
+        key_code as usize,
+        &format!(
+            "code={key_code} chars={:?} ignoring={:?} mods=0x{modifiers:x} marked={marked} search={search} {produced}",
+            characters.unwrap_or(""),
+            ignoring.unwrap_or(""),
+        ),
+    );
+}
+
 fn trace_bytes(kind: &str, bytes: &[u8]) {
     if trace_enabled() {
         trace_line(

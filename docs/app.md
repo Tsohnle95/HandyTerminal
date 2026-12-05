@@ -123,7 +123,18 @@ keyboard (Enter/Tab/arrows are consumed by it, not sent to the shell).
 
 With a plain layout the terminal's own encoder stays in charge — the input
 context is not relied on for ordinary typing, which keeps arrow/ctrl/option
-sequences and Cmd shortcuts predictable.
+sequences and Cmd shortcuts predictable. When a composition ends on Return or
+Tab the input method reports it as `doCommandBySelector:`
+(`insertNewline:`, `insertTab:`); the view forwards CR/TAB to the shell, so a
+composition can never swallow the keystroke that submits the line.
+
+The encoder (`encode_key_parts`) owns the key table: Return and the
+numeric-keypad Enter both send CR — the keypad key reports itself as
+`NSEnterCharacter` (0x03), and writing that byte raw would be `VINTR`, so the
+shell would interrupt the line instead of running it. F1-F12, Insert and forward
+delete send their xterm sequences, and any key that maps to an AppKit private-use
+code or a control character (rather than to a real terminal sequence) sends
+nothing, because the shell would receive garbage or run a control action.
 
 ## Layout padding
 
