@@ -373,9 +373,18 @@ pub fn create(mtm: MainThreadMarker, frame: NSRect) -> (Retained<HTermView>, u16
     }
 
     let metrics = measure();
-    let (cols, rows) = grid_dims(frame.size.width, frame.size.height, content_top(), &metrics);
-
-    METRICS.with(|slot| *slot.borrow_mut() = Some(metrics));
+    let (cols, rows) = match metrics {
+        Some(metrics) => {
+            let dims = grid_dims(frame.size.width, frame.size.height, content_top(), &metrics);
+            METRICS.with(|slot| *slot.borrow_mut() = Some(metrics));
+            dims
+        }
+        // No font this instant; `metrics()` re-measures on the next repaint.
+        None => {
+            eprintln!("[font] system font unavailable at launch; will retry");
+            (80, 24)
+        }
+    };
     VIEW.with(|slot| *slot.borrow_mut() = Some(view.clone()));
     start_refresh_timer();
     (view, cols, rows)
@@ -500,6 +509,13 @@ fn cursor_rect(view: &HTermView) -> Option<NSRect> {
 }
 
 fn metrics() -> Option<Metrics> {
+    if METRICS.with(|slot| slot.borrow().is_none()) {
+        // Launch-time font lookup can fail transiently; keep retrying from
+        // the repaint path so the panel recovers instead of staying blank.
+        if let Some(measured) = measure() {
+            METRICS.with(|slot| *slot.borrow_mut() = Some(measured));
+        }
+    }
     METRICS.with(|slot| {
         slot.borrow().as_ref().map(|m| Metrics {
             font: m.font.clone(),
@@ -530,28 +546,51 @@ fn pad_x() -> f64 {
 /// The system monospaced font (SF Mono) is the native terminal face; `HT_FONT`
 /// can point at any installed PostScript name (e.g. `Menlo`, `SFMono-Regular`,
 /// `JetBrainsMono-Regular`).
-fn configured_font(size: f64, bold: bool) -> Retained<NSFont> {
+///
+/// Returns `None` when AppKit hands back nil. `+[NSFont
+/// monospacedSystemFontOfSize:weight:]` has been seen returning nil after days
+/// of uptime (a font-server hiccup); the generated binding turns that into a
+/// panic, which aborts the process and kills the gesture with it. A terminal
+/// that misses one frame is fine; one that exits is not, so callers fall back
+/// to the font they already hold and retry on the next repaint.
+fn configured_font(size: f64, bold: bool) -> Option<Retained<NSFont>> {
     if let Some(name) = crate::config::get().font.clone() {
-        {
-            let candidates = if bold {
-                vec![format!("{name}-Bold"), format!("{name} Bold")]
-            } else {
-                vec![name.clone(), format!("{name}-Regular")]
-            };
-            for candidate in candidates {
-                if let Some(font) = NSFont::fontWithName_size(&NSString::from_str(&candidate), size)
-                {
-                    return font;
-                }
+        let candidates = if bold {
+            vec![format!("{name}-Bold"), format!("{name} Bold")]
+        } else {
+            vec![name.clone(), format!("{name}-Regular")]
+        };
+        for candidate in candidates {
+            if let Some(font) = NSFont::fontWithName_size(&NSString::from_str(&candidate), size) {
+                return Some(font);
             }
         }
     }
-    NSFont::monospacedSystemFontOfSize_weight(size, if bold { 0.4 } else { 0.0 })
+    let weight: f64 = if bold { 0.4 } else { 0.0 };
+    unsafe {
+        let cls = objc2::class!(NSFont);
+        let font: Option<Retained<NSFont>> =
+            msg_send![cls, monospacedSystemFontOfSize: size, weight: weight];
+        if font.is_some() {
+            return font;
+        }
+        // Last resort before giving up this frame: the plain system face is
+        // still a readable terminal font, and it exercises a different path.
+        let font: Option<Retained<NSFont>> = msg_send![cls, systemFontOfSize: size];
+        font
+    }
 }
 
-fn measure() -> Metrics {
+fn measure() -> Option<Metrics> {
     let size = configured_font_size();
-    let font = configured_font(size, false);
+    // A nil here is transient; retry briefly before calling the frame lost.
+    let font = (0..5).find_map(|attempt| {
+        let font = configured_font(size, false);
+        if font.is_none() && attempt < 4 {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        font
+    })?;
 
     let probe = NSString::from_str("M");
     let font_key = unsafe { NSFontAttributeName };
@@ -563,12 +602,12 @@ fn measure() -> Metrics {
     // the raster grid. No extra leading: inflating the line pitch is what
     // makes dense output read as a text editor instead of a terminal.
     let font_h = font.ascender() - font.descender() + font.leading();
-    Metrics {
+    Some(Metrics {
         font,
         cell_w: advance.width.max(1.0),
         cell_h: font_h.ceil().max(1.0),
         font_h,
-    }
+    })
 }
 
 /// Device pixels per point for the display the panel is on.
@@ -733,7 +772,9 @@ fn draw(view: &HTermView) {
     for run in &snapshot.runs {
         let color = rgb_color(run.fg, 1.0);
         let mut font = if run.bold {
-            configured_font(configured_font_size(), true)
+            // Recreating the bold face every run can fail transiently; the
+            // regular face the grid already measured with is a safe stand-in.
+            configured_font(configured_font_size(), true).unwrap_or_else(|| metrics.font.clone())
         } else {
             metrics.font.clone()
         };
