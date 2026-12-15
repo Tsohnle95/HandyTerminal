@@ -10,7 +10,7 @@ Short version: build the app, drag it into `/Applications`, open it.
 ## Build
 
 ```sh
-cd ~/code-repositories/monorepo/handy-terminal
+cd ~/code-repositories/handy-terminal
 sh app/scripts/bundle.sh
 ```
 
