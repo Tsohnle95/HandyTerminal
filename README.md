@@ -1,78 +1,40 @@
 # HandyTerminal
 
-A native macOS drop-down terminal. Hold **`** (or **~**) and scroll, and a
-translucent panel slides down from the top edge of the active screen with a live
-shell inside. No Hammerspoon, no kitty, no wrapper app: one Rust application with
-its own PTY, terminal grid, and CoreText renderer.
+I’d have a terminal open for a local server, another one running a build and a few more scattered across my desktop. I wanted all of them out of my way. I also wanted every single one of them to keep running.
 
-## Features
+So I tucked them into a tray at the top of my Mac’s screen.
 
-- **Gesture:** hold `` ` `` / `~` and scroll down to open, scroll up to close.
-  Tapping `` ` `` still types a backtick; ⌘/⌃/⌥/⇧+`` ` `` pass through.
-- **Tabs:** ⌘T opens a tab, ⌘W closes only that tab (its shell group gets
-  `SIGHUP`), ⌘1…⌘9 select one. The strip shows `1 ~/code` style labels.
-- **Sessions persist** across hides: shell, working directory, scrollback, and
-  running jobs stay alive while the panel is parked.
-- **Takes keyboard focus on open, without a click.** It is a non-activating
-  panel: it becomes key while the previous app stays active, so typing goes
-  straight to the terminal and nothing needs to be restored on close.
-- **Native look:** frameless vibrancy panel, flush with the true screen top,
-  linear top-down reveal driven by Core Animation.
-- **Self-cleaning:** a tab disappears when its shell exits; closing the last tab
-  hides the panel and the next open starts a fresh shell.
+![HandyTerminal pulled down over the desktop with shell tabs and the results of a test run](https://raw.githubusercontent.com/Tsohnle95/Tsohnle95.github.io/4922ea363ea03eb77daa3893b7085c0b9ab3a6b3/img/handy-desktop.png)
 
-## Requirements
+Hold the **backtick key** (`` ` ``) and **scroll down** on the screen you’re using. You can start typing as soon as the tray slides down. Scroll back up with the key held and the tray disappears. Pull it down again and you can see how that build went.
 
-- macOS 14 or newer (developed on macOS 27 arm64), Command Line Tools.
-- Rust stable (`cargo`).
-- A one-time grant of **Accessibility** and **Input Monitoring** to
-  `HandyTerminal` so the global scroll gesture can be captured. The app prompts
-  for both on first launch and retries until granted.
+I use backticks all the time when I’m writing code, so tapping the key still types one.
 
-Build instructions: [BUILD.md](BUILD.md).
+## Install it on your Mac
 
-## Build and install
+You’ll need macOS 14 or later, the Xcode Command Line Tools and Rust. From the root of this repo, run
 
 ```sh
-PATH="$HOME/.cargo/bin:$PATH"
-sh app/scripts/bundle.sh             # builds app/target/HandyTerminal.app
-sh app/scripts/bundle.sh --install   # installs /Applications/HandyTerminal.app
+sh app/scripts/bundle.sh --install
 open -a HandyTerminal
 ```
 
-A `.app` bundle is required: macOS will not activate a bare binary, so the panel
-could never take keyboard focus. The script signs with the local
-`SnapNote Local Signing` identity when available (stable TCC identity across
-rebuilds) and falls back to ad-hoc signing. Override with `HT_SIGN_ID`.
+Allow **Accessibility** and **Input Monitoring** when prompted so the gesture works while you’re in another app. The terminal icon in the menu bar also lets you show the tray, restart a shell or quit.
 
-The app is a login item; `open -a HandyTerminal` restarts it if it is ever not
-running.
+## The shortcuts I use
 
-## Usage
+| Shortcut | What it does |
+| --- | --- |
+| ⌘T | Open another shell |
+| ⌘1 through ⌘9 | Jump straight to a tab |
+| ⌘F | Search previous output. Return and Shift+Return move between matches |
+| ⌘C and ⌘V | Copy selected text and paste |
+| ⌘W | Close the current shell and end its session |
+| ⌘R | Restart the current shell |
 
-| Input | Result |
-|---|---|
-| hold `` ` `` or `~`, scroll down | open the panel |
-| hold `` ` `` or `~`, scroll up | close the panel (reverse direction without releasing) |
-| tap `` ` `` / `~` | type the character |
-| ⌘T | new tab |
-| ⌘W | close the active tab (only that shell) |
-| ⌘1 … ⌘9 | select tab |
-| ⌘V | paste (bracketed paste when the shell enables it) |
-| drag in the grid | select text; ⌘C copies it |
-| double-click | select a word |
-| ⌘A | select all visible text |
-| ⌘F | search scrollback (Enter/Shift+Enter next/previous, Esc closes) |
-| ⌘R | restart the active tab's shell (recovery from a wedged shell) |
+## Make it yours
 
-A menu-bar item (terminal icon) offers Show / Hide Panel, New Tab, Restart Shell
-and Quit, so the background app never needs a terminal of its own to control it.
-| scroll over the panel | scroll through scrollback (typing returns to the live prompt) |
-
-## Configuration
-
-The app reads `~/.config/handy-terminal/config` once at launch (`key = value`,
-`#` comments, unknown keys ignored):
+HandyTerminal reads `~/.config/handy-terminal/config` when it starts. Here’s an example.
 
 ```ini
 font = Menlo        # any installed font family or PostScript name
@@ -83,38 +45,10 @@ opacity = 0.55      # background fill over the vibrancy
 scrollback = 2000   # history lines
 ```
 
-Every key has an environment override for quick experiments: `HT_FONT`,
+Every key has an environment override for quick experiments including `HT_FONT`,
 `HT_FONT_SIZE`, `HT_PADDING`, `HT_HEIGHT`, `HT_OPACITY`, `HT_SCROLLBACK`.
 Restart the app after changing anything.
 
-## Project layout
+I originally got this working with [Hammerspoon and kitty](legacy/README.md). The current version is one Rust app. I wrote about [how the gesture works](https://tsohnle95.github.io/handy-terminal.html), and there’s more in the [build guide](BUILD.md) and [technical notes](docs/app.md).
 
-| Path | Purpose |
-|---|---|
-| [`app/src/panel.rs`](app/src/panel.rs) | window, geometry, reveal animation, focus |
-| [`app/src/gesture.rs`](app/src/gesture.rs) | global event tap: hold-`` ` `` + scroll, replay |
-| [`app/src/term.rs`](app/src/term.rs) | PTY sessions, grids, cwd lookup, tab registry |
-| [`app/src/view.rs`](app/src/view.rs) | tab strip and grid drawing, key encoding |
-| [`app/src/hotkey.rs`](app/src/hotkey.rs) | optional Carbon hotkey (disabled by default) |
-| [`app/scripts/bundle.sh`](app/scripts/bundle.sh) | build, sign, install the `.app` |
-| [`docs/app.md`](docs/app.md) | architecture, permissions, diagnostics |
-| [`legacy/`](legacy/README.md) | archived Hammerspoon + kitty implementation |
-
-## Diagnostics
-
-Runtime logs go to `~/Library/Logs/HandyTerminal.log`. `--selftest` exercises the
-panel open/close, and test hooks (`panel_test`, `tabs_test`, `close_test`,
-`dead_test`, `cwd_test`, `motion_test`, `duration_ms`) can be enabled through
-`Contents/Resources/test.conf` in a test bundle. See
-[`docs/app.md`](docs/app.md).
-
-## Legacy
-
-The previous implementation (a Hammerspoon module driving a kitty clone) is
-archived under [`legacy/`](legacy/README.md) for reference. It is not built,
-installed, or supported; the native app in [`app/`](app/Cargo.toml) is the
-current version.
-
-## License
-
-MIT. See [LICENSE](LICENSE).
+[MIT licence](LICENSE)
